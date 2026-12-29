@@ -31,6 +31,12 @@ jobs:
           docker compose config --quiet
           docker compose build worker bandsintown-runner
 
+      - name: Block outbound connections from the test services
+        run: |
+          for bridge in gcsmoke-worker gcsmoke-browser; do
+            sudo iptables -w -I DOCKER-USER 1 -i "$bridge" ! -o "$bridge" -m conntrack --ctstate NEW -j REJECT
+          done
+
       - name: Prepare an offline Chromium profile
         run: |
           docker compose run --rm --no-deps --pull never --entrypoint bash bandsintown-runner -ceu '
@@ -68,4 +74,11 @@ jobs:
 
       - name: Remove the disposable stack and profile
         if: always()
-        run: docker compose down --volumes --remove-orphans
+        run: |
+          docker compose down --volumes --remove-orphans
+          for bridge in gcsmoke-worker gcsmoke-browser; do
+            rule=(-i "$bridge" ! -o "$bridge" -m conntrack --ctstate NEW -j REJECT)
+            if sudo iptables -w -C DOCKER-USER "${rule[@]}" 2>/dev/null; then
+              sudo iptables -w -D DOCKER-USER "${rule[@]}"
+            fi
+          done
