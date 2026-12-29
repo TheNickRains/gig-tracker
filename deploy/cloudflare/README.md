@@ -18,7 +18,7 @@ npx cf deploy --prebuilt
 
 The first deployment needs the Worker secrets declared in `cloudflare.config.ts`. Supply them through Cloudflare’s secret bindings or a private JSON file with `cf deploy --prebuilt --secrets-file /path/to/secrets.json`. The Pages build receives only the public Supabase settings and Worker URL.
 
-The default build enables the calendar trigger. Use `npm run build -- --mode cutover` to deploy the HTTP handlers first with scheduling paused. The separate `inbox-enabled` build also enables Gmail processing and its ten-minute polling schedule. `MAIL_SEND_FROM` and `REMINDERS_FROM` each require a fixed ISO timestamp to dispatch items due on or after that time. Set them to `disabled` to pause dispatch. Preserve the original cutoffs on later deployments.
+The default build checks show publishing at minutes 0, 10, 20, 30, 40, and 50 each hour. Five minutes after each check, it reads connected Google Calendars and updates imported busy days in Gig Collective. Use `npm run build -- --mode cutover` to deploy the HTTP handlers with both schedules paused. In `inbox-enabled` mode the offset run also syncs pipeline bookings back to Google, checks Gmail, and processes enabled outbound tasks. `MAIL_SEND_FROM` and `REMINDERS_FROM` each require a fixed ISO timestamp to dispatch items due on or after that time. Set them to `disabled` to pause dispatch. Preserve the original cutoffs on later deployments.
 
 ## Connect the artist
 

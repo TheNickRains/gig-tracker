@@ -1,61 +1,44 @@
-# Calendar publishing setup
+# Calendar publishing and Bandsintown sign-in
 
-The publisher subscribes directly to the Google Calendar identified by `SHOW_SYNC_CALENDAR_ID` using Google’s HTTPS event watch. Create and edit your dates in Google Calendar by hand or as recurring events. This watch operates independently of Gig Collective’s booking pipeline. The publishing queue belongs to one artist UUID and one Google Calendar ID. Other artists’ Google connections and booking records do not feed this queue. The worker refuses to reuse that queue if its configured Calendar ID changes. Gig Collective’s **Calendar → Show publishing** panel displays results, and a WebSocket delivers queued changes from the worker to the Bandsintown browser runner. It reconciles when renewing the Google subscription, on startup, and when you choose **Recheck Calendar**.
+Gig Collective watches the artist's booking Google Calendar for public shows. The Cloudflare Worker receives HTTPS notifications and reconciles the calendar every ten minutes. Supabase stores the queue and published event IDs. Cloudflare opens a browser on demand and stores the verified artist session in a private Durable Object. View the queue in the [production app](https://gig.nicholasrains.com/app).
 
-## Worker and Calendar
+## Connect the production artist
 
-1. Apply `supabase/migration-041-calendar-publishing.sql` to the Gig Collective database and deploy the updated worker and PWA. Run a single replica of the publishing worker.
-2. Use the existing Gig Collective Google connection for `booking@nickrainsmusic.com`. The worker takes the token only from the configured artist's connection and verifies the signed-in Google email before watching the booking calendar. The publisher does not edit Calendar events. A separate grant is optional. [Google Calendar watch scopes](https://developers.google.com/workspace/calendar/api/v3/reference/events/watch)
-3. Set these worker environment variables in the deployment dashboard.
+1. In **Calendar → Show publishing**, select **Connect Bandsintown** or **Reconnect Bandsintown**, then **Open private sign-in**.
+2. In the private viewer, sign in to Bandsintown for Artists and select Nick Rains (artist ID `3251702`). Open that artist's dashboard.
+3. Return to Gig Collective and select **Finish sign-in** within five minutes. This verifies the saved session in a new browser. If the viewer expires, use **Refresh sign-in link**.
+4. For a listing in **Needs review**, check the artist's **Upcoming Events** for the date, time and named venue before using **Retry Bandsintown**. An interrupted save can already be visible there. Review a requested removal against the same event before approving it.
 
-   | Variable | Value |
-   |---|---|
-   | `SHOW_SYNC_ARTIST_ID` | Nick’s UUID from the Gig Collective `artists` table |
-   | `SHOW_SYNC_CALENDAR_ID` | Defaults to `booking@nickrainsmusic.com`. Set the actual calendar ID if bookings live on a separate calendar. |
-   | `SHOW_SYNC_URL` | Public HTTPS origin of the Gig worker |
-   | `SHOW_SYNC_GOOGLE_REFRESH_TOKEN` | Optional dedicated read-only grant. Leave unset to reuse the existing booking-account connection. |
-   | `SHOW_SYNC_RUNNER_TOKEN` | Required for live publishing. Set a dedicated random secret of at least 32 characters and share it with the local browser runner |
-   | `SHOW_SYNC_SHEETS_TOKEN` | A different random secret of at least 32 characters for the workbook |
-   | `SHOW_SYNC_LIVE` | Keep `false` for the initial preview |
-   | `SHOW_SYNC_PILOT_EVENT_ID` | An optional Google event ID that limits live changes to one listing during the supervised trial |
+Production uses the private Cloudflare viewer opened by the app. SSH tunnels, Railway service IDs, the standalone browser image and its persistent volume belong to the legacy deployment. Operators running their own Linux installation can use the [Linux hosting instructions](../deploy/linux/README.md).
 
-   If using a dedicated grant, the existing `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` must match the OAuth client that issued its refresh token. If `PLACES_API_KEY` is set, enable Places Text Search and Time Zone for venue lookup.
-4. Review the initial queue before enabling writes. Confirm gigs by setting the event color to Sage or Basil. Gray, uncolored, and other events stay off the publishing queue and appear under **Held back**, where applicable. In Calendar notes use `Show type: Original`, `Show type: Cover`, or `Show type: Busking`. The `Original:`, `Cover:`, and `Busking:` title prefixes also work. Add public details on separate lines using `Doors:`, `Show time:`, `Ticket price:`, `Ticket URL:`, or `Public notes:`. Put the named venue and address in Location. Use `Publish: No`, `HOLD`, or `PRIVATE` to take the show out of publication.
+## Calendar and worker configuration
 
-Cover and busking shows publish with free admission. A cover booking can include a venue RSVP link in `Ticket URL:`. Original shows use their own admission details.
+The publishing queue belongs to one artist UUID and one Google Calendar ID. The Worker refuses to reuse that queue if its configured calendar changes. It verifies the Google account for the configured artist before watching the calendar. Calendar publishing reads source events; the booking pipeline has its own calendar sync.
 
-## Hosted Bandsintown browser
+| Worker setting | Purpose |
+|---|---|
+| `SHOW_SYNC_ARTIST_ID` | Artist UUID in the Gig Collective database |
+| `SHOW_SYNC_CALENDAR_ID` | Booking calendar ID, normally `booking@nickrainsmusic.com` |
+| `SHOW_SYNC_URL` | Public callback origin, currently `https://gig-collective-api.thenickrains.workers.dev` |
+| `SHOW_SYNC_RUNNER_TOKEN` | Dedicated Worker secret used by the publisher |
+| `SHOW_SYNC_LIVE` | Enables live publishing when set to `true`. Use `false` to pause writes. |
 
-The Calendar webhook and queue live in `gig-worker`. Run the Bandsintown browser as a second persistent service in the same Railway project. The Mac is only used to open an authenticated SSH tunnel during sign-in.
+The Worker uses the artist's existing Google connection. Its deployment declares the OAuth, Supabase, Places and browser bindings. Enable Places Text Search and Time Zone on the configured Google project for venue lookup. Apply the repository's database migrations, including the calendar publishing schema, when setting up a new environment. [Cloudflare Worker deployment](../deploy/cloudflare/README.md) · [Pages release](../scripts/pages/README.md) · [Google Calendar watch scopes](https://developers.google.com/workspace/calendar/api/v3/reference/events/watch)
 
-1. Create a Railway service named `bandsintown-runner` from the same repository and branch. Set its root directory to `/worker` and set `RAILWAY_DOCKERFILE_PATH=Dockerfile.bandsintown`. Attach a volume at `/data`. Keep the service private. Chromium and the sign-in viewer listen on the container loopback.
-2. Set `SHOW_SYNC_BROWSER_SETUP=true` on the browser service and deploy it. Copy its **Service Instance ID** from Railway. Add your SSH key to Railway if needed, then open the tunnel below in your Mac’s Terminal using that ID. Keep the SSH shell open while you use [the private browser viewer](http://127.0.0.1:6081/vnc.html?autoconnect=true). Sign in to Bandsintown for Artists as an editor for Nick Rains (artist ID `3251702`) and select **Keep me logged in** if available. Leave the Nick Rains artist dashboard tab open inside Chromium. Close the viewer and SSH tunnel after sign-in. The browser profile stays in the Railway volume. [Railway SSH port forwarding](https://docs.railway.com/cli/ssh)
+For an installation that needs a supervised trial, bind `SHOW_SYNC_PILOT_EVENT_ID` to the Google event ID copied with **Copy trial ID** before enabling live writes. A cover show exercises Bandsintown. An original also exercises the Worker's `/calendar-publish/public` feed, which the fan site reads. An installation using a dedicated Google grant can bind `SHOW_SYNC_GOOGLE_REFRESH_TOKEN` and the matching OAuth client.
 
-   ```bash
-   ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
-     -L 127.0.0.1:6081:127.0.0.1:6080 <service-instance-id>@ssh.railway.com
-   ```
+## Prepare a show
 
-3. Set the following on `bandsintown-runner`, then redeploy. Share the runner token with `gig-worker`. Use a Railway variable reference for the existing Gemini key. [Railway variable references](https://docs.railway.com/variables)
+Create or edit the event in the booking calendar. Confirm it by setting its color to Sage or Basil. Gray, uncolored and other events stay off the publishing queue and may appear under **Held back**. In the notes use `Show type: Original`, `Show type: Cover`, or `Show type: Busking`. The `Original:`, `Cover:` and `Busking:` title prefixes also work.
 
-   | Variable | Value |
-   |---|---|
-   | `SHOW_SYNC_BROWSER_SETUP` | `false` |
-   | `SHOW_SYNC_URL` | `https://gig-worker-production.up.railway.app` |
-   | `SHOW_SYNC_RUNNER_TOKEN` | The same dedicated random token of at least 32 characters on both services |
-   | `GEMINI_API_KEY` | Reference the worker’s existing key with `${{gig-worker.GEMINI_API_KEY}}` |
+Put the named venue and its address in Location. On separate lines include any `Doors:`, `Show time:`, `Ticket price:`, `Ticket URL:`, or `Public notes:` that belong on the public listing. Cover and busking shows use free admission. A cover can include the venue's RSVP link. Originals use their own admission details and appear on the live-site feed. Use `Publish: No`, `HOLD`, or `PRIVATE` to take a show out of publication. Use **Recheck Calendar** when you need to reconcile manually.
 
-4. In **Show publishing**, use **Copy trial ID** for one show. In a single Railway deploy for `gig-worker`, set `SHOW_SYNC_PILOT_EVENT_ID` to that ID, set the runner token, and set `SHOW_SYNC_LIVE=true`. Verify the pilot listing and the update/delete workflow before removing the pilot ID. A trial on a cover show exercises Bandsintown. An original also exercises the separate live-site feed. Keep the active site on the production Gig worker feed or set `VITE_SHOW_FEED_URL` for a different host.
-5. If a show asks you to sign in again, reconnect the private tunnel from step 2, sign in, and leave the artist dashboard tab open. Check the affected listing, then use **Retry Bandsintown**.
+## Optional weekly Sheets view
 
-If Bandsintown takes you to a particular dashboard URL after login, you can set `SHOW_SYNC_BANDSINTOWN_URL` to that URL on the browser service. Use the Bandsintown for Artists address without temporary sign-in or callback parameters.
+For installations that enable the weekly export, bind a separate `SHOW_SYNC_SHEETS_TOKEN` of at least 32 characters on the Worker. The production deployment does not provision a workbook or bind this optional token.
 
-The hosted runner verifies that a Calendar job is current before interacting with a dashboard control. Uncertain saves go into the private review queue. Stop the hosted browser service to pause Bandsintown writes.
+Under `nickrainsmusic@gmail.com`, make a workbook with a tab called **Template** copied from the current Bandsintown **Upload Events** download. [Linked template](https://docs.google.com/spreadsheets/d/1BwhgMbrQDq25IfdoGkJCXmC75M-XfdPiLzmT_lgksQw/edit?usp=sharing)
 
-## Weekly Sheets view
+Add `bandsintown-week.gs` under **Extensions → Apps Script** in the workbook. In **Project Settings → Script properties**, set `SHOW_SYNC_URL`, `SHOW_SYNC_SHEETS_TOKEN`, and, if needed, `TEMPLATE_HEADER_ROW`. Reopen the workbook and choose **Bandsintown → Prepare next week** or **Set up Friday refresh**. The script creates a Monday–Sunday batch and adjacent review tab in the workbook's time zone.
 
-Under `nickrainsmusic@gmail.com`, make a workbook with a tab called **Template** copied from the current Bandsintown **Upload Events** download. Cross-check it against [your linked template](https://docs.google.com/spreadsheets/d/1BwhgMbrQDq25IfdoGkJCXmC75M-XfdPiLzmT_lgksQw/edit?usp=sharing).
-
-Add `bandsintown-week.gs` under **Extensions → Apps Script** in that workbook. In **Project Settings → Script properties**, set `SHOW_SYNC_URL`, `SHOW_SYNC_SHEETS_TOKEN`, and, if needed, `TEMPLATE_HEADER_ROW`. Reopen the workbook and choose **Bandsintown → Prepare next week** or **Set up Friday refresh**. The script generates a Monday–Sunday batch and an adjacent review tab using the workbook’s time zone. It uses the worker’s private weekly endpoint, so the Gmail account needs access to the workbook.
-
-If using the file as a fallback, pause automatic Bandsintown publishing and compare the rows with the current dashboard before submitting. Verify the accepted file format in the live dashboard.
+If using the export as a fallback, pause automatic publishing and compare its rows with the current artist dashboard before submitting. Verify the file format accepted by the live dashboard.

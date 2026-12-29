@@ -6,6 +6,9 @@
   "scripts": {
     "start": "node server.js",
     "build:pages": "node scripts/pages/build.cjs",
+    "build:pages:production": "node scripts/pages/production.cjs build",
+    "deploy:pages": "npm run build:pages:production && npx --yes wrangler@4.121.0 pages deploy dist/pages --project-name gig-collective --branch main && npm run verify:pages",
+    "verify:pages": "node scripts/pages/production.cjs verify",
     "test": "node --test tests/*.test.cjs",
     "test:database": "node tests/database-reliability.cjs"
   },

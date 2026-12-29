@@ -83,6 +83,7 @@ const http = httpServerHandler({ port });
 export default {
   fetch: http.fetch,
   async scheduled(controller) {
+    if (env.SCHEDULES_PAUSED === 'true') return;
     if (!runtime.configured) throw new Error('Gig worker configuration incomplete');
     if (controller.cron === '5-59/10 * * * *') {
       await scheduler().poll();
