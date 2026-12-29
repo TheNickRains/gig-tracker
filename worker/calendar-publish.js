@@ -480,11 +480,15 @@ function createCalendarPublisher(deps, env = process.env) {
         if (!/^[\w-]{1,512}$/.test(event || '') || (pilot && event !== pilot)) return response(req, res, 400);
         const path = showsPath + '&' + filtered('event_id', event) + '&status=eq.review';
         const [job] = await deps.get(path + '&select=revision,operation,listing,bandsintown_id&limit=1');
-        if (!job || job.listing?.validationIssue || (job.operation === 'remove' &&
+        const receipt = params.get('receipt');
+        const pinned = params.has('revision') || receipt !== null;
+        if (!job || job.listing?.validationIssue || (pinned && job.operation !== 'remove') ||
+            (receipt !== null && receipt !== job.bandsintown_id) || (job.operation === 'remove' &&
             (!/^\d{1,30}$/.test(job.bandsintown_id || '') || !futureRemoval(job.listing) || params.get('revision') !== job.revision))) {
           return response(req, res, 409, { error: 'Resolve this issue in Calendar or Bandsintown first' });
         }
-        const changed = await deps.patch(path + '&' + filtered('revision', job.revision), {
+        const removal = job.operation === 'remove' ? '&operation=eq.remove&' + filtered('bandsintown_id',job.bandsintown_id) : '';
+        const changed = await deps.patch(path + '&' + filtered('revision', job.revision) + removal, {
           status: 'pending', issue: null, revision: randomUUID(), updated_at: new Date().toISOString(),
         });
         if (!changed.length) return response(req, res, 409);

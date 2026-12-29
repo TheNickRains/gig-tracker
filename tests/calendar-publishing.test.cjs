@@ -429,9 +429,9 @@ test('only the owner can approve the displayed removal revision with its dated r
     patch:async (path, data)=>{ patches.push({path,data}); return [data]; }
   },{SHOW_SYNC_ARTIST_ID:'artist',SHOW_SYNC_LIVE:'true',SHOW_SYNC_RUNNER_TOKEN:'runner-secret-long-enough-for-testing',SHOW_SYNC_URL:'https://worker.example'});
   t.after(()=>publisher.close());
-  async function retry(revision, owner='artist') {
+  async function retry(revision, owner='artist', receipt) {
     const pathname = '/calendar-publish/retry';
-    const req = {method:'POST',headers:{owner},url:pathname+'?event=show'+(revision?'&revision='+revision:'')};
+    const req = {method:'POST',headers:{owner},url:pathname+'?event=show'+(revision?'&revision='+revision:'')+(receipt?'&receipt='+receipt:'')};
     const res = { writeHead(code) { this.code = code; }, end() {} };
     await publisher.route(req,res,pathname); return res.code;
   }
@@ -443,7 +443,14 @@ test('only the owner can approve the displayed removal revision with its dated r
     job = {...good,...fields}; assert.equal(await retry(good.revision),409);
   }
   assert.deepEqual(patches,[]);
-  job = good; assert.equal(await retry(good.revision),202);
+  job = good;
+  assert.equal(await retry(good.revision,'artist','different'),409);
+  assert.equal(await retry(undefined,'artist',good.bandsintown_id),409);
+  assert.equal(await retry(good.revision,'artist',good.bandsintown_id),202);
+  assert.match(patches[0].path,/operation=eq.remove&bandsintown_id=eq.1234/);
   assert.equal(patches[0].data.status,'pending'); assert.ok(patches[0].path.includes('revision=eq.'+good.revision));
-  job = {...good, operation:'upsert'}; assert.equal(await retry(),202);
+  job = {...good, operation:'upsert'};
+  assert.equal(await retry(good.revision),409);
+  assert.equal(await retry(good.revision,'artist',good.bandsintown_id),409);
+  assert.equal(await retry(),202);
 });
