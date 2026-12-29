@@ -98,14 +98,15 @@ function createMailProcessor(api) {
       } catch (e) { api.error('sent mail bookkeeping', m.id, errorText(e)); }
     }
   }
-  async function run() {
+  async function run(since) {
     await reconcile();
-    const due = await api.get(`scheduled_messages?status=eq.scheduled&send_at=lte.${encodeURIComponent(new Date().toISOString())}&order=send_at.asc&select=*`);
+    const minimum = since ? '&send_at=gte.' + encodeURIComponent(since) : '';
+    const due = await api.get(`scheduled_messages?status=eq.scheduled&send_at=lte.${encodeURIComponent(new Date().toISOString())}${minimum}&order=send_at.asc&select=*`);
     for (const m of due) {
       try { await dispatch(m); } catch (e) { api.error('send processing', m.id, errorText(e)); }
     }
     await recordAccepted();
   }
-  return { process() { if (!running) running = run().finally(() => { running = null; }); return running; }, receivedReply };
+  return { process(since) { if (!running) running = run(since).finally(() => { running = null; }); return running; }, receivedReply };
 }
 module.exports = { createMailProcessor };

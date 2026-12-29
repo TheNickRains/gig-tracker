@@ -1,0 +1,49 @@
+name: gig-collective
+
+services:
+  worker:
+    build: ./worker
+    env_file:
+      - path: ${GIG_WORKER_ENV_FILE:-/etc/gig-collective/worker.env}
+        format: raw
+    environment:
+      PORT: "8080"
+    ports:
+      - "127.0.0.1:${GIG_WORKER_PORT:-8080}:8080"
+    init: true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/').then(async r => { if (!r.ok || await r.text() !== 'ok') process.exit(1) }).catch(() => process.exit(1))"]
+      timeout: 5s
+      interval: 30s
+      start_period: 15s
+
+  bandsintown-runner:
+    build:
+      context: ./worker
+      dockerfile: Dockerfile.bandsintown
+    env_file:
+      - path: ${GIG_BROWSER_ENV_FILE:-/etc/gig-collective/browser.env}
+        format: raw
+    environment:
+      SHOW_SYNC_BROWSER_VOLUME: /data
+      SHOW_SYNC_VIEWER_BIND: 0.0.0.0
+    volumes:
+      - browser-profile:/data
+    networks:
+      - browser
+    ports:
+      - "127.0.0.1:${GIG_VIEWER_PORT:-6080}:6080"
+    restart: unless-stopped
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "node", "-e", "Promise.all(['http://127.0.0.1:9222/json/version','http://127.0.0.1:6080/vnc.html'].map(async url => { if (!(await fetch(url)).ok) throw Error() })).catch(() => process.exit(1))"]
+      timeout: 5s
+      interval: 30s
+      start_period: 30s
+
+networks:
+  browser: {}
+
+volumes:
+  browser-profile: {}

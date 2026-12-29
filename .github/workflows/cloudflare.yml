@@ -1,0 +1,25 @@
+name: Cloudflare build
+on:
+  pull_request:
+    paths:
+      - 'worker/**'
+      - 'tests/**'
+      - 'deploy/cloudflare/**'
+      - '.github/workflows/cloudflare.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci --prefix worker
+      - run: npm ci --prefix deploy/cloudflare
+      - run: npm test
+      - run: npm run build
+        working-directory: deploy/cloudflare
+      - run: npx cf deploy --prebuilt --dry-run
+        working-directory: deploy/cloudflare

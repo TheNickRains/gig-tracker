@@ -6,14 +6,15 @@
 //  • POLL (fallback, every POLL_MINUTES): scans pipeline contacts' recent mail,
 //    catches anything push missed and re-arms the watch (which expires ~7 days).
 //
-// Zero dependencies — Node 18+ global fetch. Runs as its own Railway service.
+// Shared HTTP handlers for the standalone Node service and Cloudflare Workers.
 // Env (worker service Variables): SUPABASE_URL, SUPABASE_SERVICE_KEY (service_role),
 // GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GMAIL_TOPIC, PUSH_TOKEN, POLL_MINUTES.
 
 const http = require("http");
 const webpush = require("web-push");
 const { createMailProcessor } = require('./reliable-mail');
-const { safeSiteFetch } = require('./safe-site-fetch');
+const { mailboxStep } = require('./cloudflare-mail');
+const { safeSiteFetch, edgeSiteFetch } = require('./safe-site-fetch');
 const { dayInZone, eventDays } = require('./calendar-days');
 const { createCalendarPublisher } = require('./calendar-publish');
 const { resolveShowVenue } = require('./calendar-venue');
@@ -30,12 +31,22 @@ const GEMINI_MODEL = (process.env.GEMINI_MODEL || "gemini-2.5-flash").trim();
 const INTERVAL = (Number(process.env.POLL_MINUTES) || 10) * 60000;
 const PORT = process.env.PORT || 8080;
 
-if (!SUPA || !SVC || !GCID || !GCS) {
-  console.error("Missing env: need SUPABASE_URL, SUPABASE_SERVICE_KEY, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET");
-  process.exit(1);
+const configured = Boolean(SUPA && SVC && GCID && GCS);
+let platform;
+function background(promise) {
+  if (platform) platform.waitUntil(promise);
 }
-function keyClaim(jwt, c) { try { return JSON.parse(Buffer.from(jwt.split(".")[1], "base64").toString())[c]; } catch (e) { return "?"; } }
-console.log("Supabase key — role:", keyClaim(SVC, "role"), "ref:", keyClaim(SVC, "ref"), "| GMAIL_TOPIC:", GMAIL_TOPIC || "(none)", "| Gemini:", GEMINI_KEY ? GEMINI_MODEL : "OFF (no GEMINI_API_KEY)");
+
+// A cutover timestamp only admits due work at or after service restoration.
+// Keep each outbound channel independently disabled until its cutoff is set.
+function cutover(name) {
+  if (!platform) return { enabled: true };
+  const value = process.env[name];
+  if (!value || !/^\d{4}-\d{2}-\d{2}T.+(?:Z|[+-]\d{2}:\d{2})$/.test(value) || !Number.isFinite(Date.parse(value))) {
+    return { enabled: false };
+  }
+  return { enabled: true, since: new Date(value).toISOString() };
+}
 
 const sHeaders = { apikey: SVC, Authorization: "Bearer " + SVC, "Content-Type": "application/json" };
 async function sGet(path) {
@@ -141,12 +152,17 @@ async function refreshAccessToken(refreshToken) {
 async function gmailSearch(token, q) {
   const messages = []; let pageToken;
   do {
-    const params = new URLSearchParams({ q, maxResults:'500' }); if (pageToken) params.set('pageToken',pageToken);
-    const r = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages?${params}`, { headers:{ Authorization:'Bearer ' + token }, signal:AbortSignal.timeout(30000) });
-    if (!r.ok) throw new Error('Gmail search failed: ' + r.status);
-    const j = await r.json(); messages.push(...(j.messages || [])); pageToken = j.nextPageToken;
+    const page = await gmailSearchPage(token, q, pageToken);
+    messages.push(...(page.messages || [])); pageToken = page.nextPageToken;
   } while (pageToken);
   return messages;
+}
+async function gmailSearchPage(token, q, pageToken, maxResults = 500) {
+  const params = new URLSearchParams({ q, maxResults:String(maxResults) });
+  if (pageToken) params.set('pageToken', pageToken);
+  const r = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages?${params}`, { headers:{ Authorization:'Bearer ' + token }, signal:AbortSignal.timeout(30000) });
+  if (!r.ok) throw new Error('Gmail search failed: ' + r.status);
+  return r.json();
 }
 async function gmailGet(token, id) {
   const r = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${id}?format=full`, { headers: { Authorization: "Bearer " + token }, signal:AbortSignal.timeout(30000) });
@@ -176,15 +192,18 @@ function isRealMail(full) {
 async function gmailHistory(token, startHistoryId) {
   const ids = new Set(); let pageToken, historyId = startHistoryId;
   do {
-    const params = new URLSearchParams({ startHistoryId, historyTypes:'messageAdded', maxResults:'500' });
-    if (pageToken) params.set('pageToken',pageToken);
-    const r = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/history?${params}`, { headers:{ Authorization:'Bearer ' + token }, signal:AbortSignal.timeout(30000) });
-    if (!r.ok) { const e = new Error('Gmail history failed: ' + r.status); e.status = r.status; throw e; }
-    const j = await r.json();
+    const j = await gmailHistoryPage(token, startHistoryId, pageToken);
     (j.history || []).forEach(h => (h.messagesAdded || []).forEach(m => { if (m.message?.id) ids.add(m.message.id); }));
     historyId = j.historyId || historyId; pageToken = j.nextPageToken;
   } while (pageToken);
   return { ids:[...ids], historyId };
+}
+async function gmailHistoryPage(token, startHistoryId, pageToken, maxResults = 500) {
+  const params = new URLSearchParams({ startHistoryId, historyTypes:'messageAdded', maxResults:String(maxResults) });
+  if (pageToken) params.set('pageToken',pageToken);
+  const r = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/history?${params}`, { headers:{ Authorization:'Bearer ' + token }, signal:AbortSignal.timeout(30000) });
+  if (!r.ok) { const e = new Error('Gmail history failed: ' + r.status); e.status = r.status; throw e; }
+  return r.json();
 }
 function header(msg, name) {
   const hs = (msg.payload && msg.payload.headers) || [];
@@ -285,7 +304,7 @@ async function recordUnmatched(artistId, selfEmail, full) {
     // unique gmail_id means r.ok ⇒ this row is new, so we won't double-notify.
     const ageMs = full.internalDate ? Date.now() - Number(full.internalDate) : Infinity;
     if (ageMs < 15 * 60 * 1000) {
-      notify(artistId, "New lead — " + row.from_name + " emailed", row.subject, "/app").catch(() => {});
+      await notify(artistId, "New lead — " + row.from_name + " emailed", row.subject, "/app").catch(() => {});
     }
   }
 }
@@ -293,13 +312,15 @@ async function recordUnmatched(artistId, selfEmail, full) {
 // Quiet backfill: pull the FULL Gmail history with a deal's contact into the
 // conversation (both directions, real dates, deduped). No notifications, no
 // stage moves — this is archaeology, not news.
-async function ingestContactHistory(artistId, token, entryId) {
+async function ingestContactHistory(artistId, token, entryId, slice) {
   const rows = await sGet(`pipeline_entries?id=eq.${entryId}&artist_id=eq.${artistId}&select=id,last_activity_at,person:people!pipeline_entries_person_id_fkey(email),contact:contacts(email)`);
   if (!rows.length) return { added: 0, error: "deal not found" };
   const entry = rows[0];
   const email = (entry.person && entry.person.email) || (entry.contact && entry.contact.email);
   if (!email) return { added: 0, error: "no email on contact" };
-  const msgs = await gmailSearch(token, `(from:${email} OR to:${email})`);
+  const q = `(from:${email} OR to:${email})`;
+  const page = slice ? await gmailSearchPage(token, q, slice.pageToken, 3) : null;
+  const msgs = page ? page.messages || [] : await gmailSearch(token, q);
   let added = 0, newest = null;
   for (const m of msgs) {
     const full = await gmailGet(token, m.id);
@@ -336,17 +357,23 @@ async function ingestContactHistory(artistId, token, entryId) {
   // Purge only confirmed draft autosaves from past ingests. A missing Gmail
   // message may have been genuine mail deleted later; preserve its history. Only email_sync rows with a message id are candidates — manual
   // notes and system markers are untouchable.
+  if (slice) return { added, pageToken:page.nextPageToken || null };
+  const removed = await purgeDrafts(token, await loggedActivities(entry.id), new Set(msgs.map(m => m.id)));
+  console.log("history ingest:", email, "added", added, "of", msgs.length, removed ? `— purged ${removed} phantom draft(s)` : "");
+  return { added, removed };
+}
+function loggedActivities(entryId) {
+  return sGet(`activities?pipeline_entry_id=eq.${entryId}&source=eq.email_sync&kind=in.(email_in,email_out)&email_message_id=not.is.null&select=id,email_message_id&limit=100`);
+}
+async function purgeDrafts(token, logged, liveIds = new Set()) {
   let removed = 0;
-  const logged = await sGet(`activities?pipeline_entry_id=eq.${entry.id}&source=eq.email_sync&kind=in.(email_in,email_out)&email_message_id=not.is.null&select=id,email_message_id&limit=100`);
-  const liveIds = new Set(msgs.map((m) => m.id));
   for (const a of logged) {
     if (liveIds.has(a.email_message_id)) continue;
     const r = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${a.email_message_id}?format=minimal`, { headers: { Authorization: "Bearer " + token } });
     if (r.status === 404) continue; // Deleted real mail is still valid conversation history.
     if (r.ok && ((await r.json()).labelIds || []).includes('DRAFT')) { await sDelete(`activities?id=eq.${a.id}`); removed++; }
   }
-  console.log("history ingest:", email, "added", added, "of", msgs.length, removed ? `— purged ${removed} phantom draft(s)` : "");
-  return { added, removed };
+  return removed;
 }
 
 // The message's own From header names the sender FOREVER — the deal's current
@@ -375,7 +402,7 @@ async function applyMessage(entry, full, contactEmail, artistId) {
       // Never auto-moves hold/booked/played (conversation continues, deal state doesn't regress) or dead (terminal).
       if (["lead", "pitched", "passed", "outreach", "waiting", "followup"].includes(entry.status)) patch.status = "talks";
       await sPatch(`pipeline_entries?id=eq.${entry.id}`, patch);
-      if (artistId) notify(artistId, "You've got mail — " + contactEmail.split("@")[0] + " replied", body, "/app#entry/" + entry.id).catch(() => {});
+      if (artistId) await notify(artistId, "You've got mail — " + contactEmail.split("@")[0] + " replied", body, "/app#entry/" + entry.id).catch(() => {});
       await aiEnrich(entry, isNew.id, body);
     }
   } else {
@@ -442,6 +469,7 @@ async function venueContactMap(artistId) {
 // prevents a slower worker from moving a newer history cursor backwards.
 const pushRuns = new Map();
 function handlePush(emailAddress, notifHistoryId) {
+  if (platform) return platform.handlePush(emailAddress, notifHistoryId);
   const previous = pushRuns.get(emailAddress) || Promise.resolve();
   const run = previous.catch(() => {}).then(() => processPush(emailAddress, notifHistoryId));
   pushRuns.set(emailAddress,run);
@@ -466,7 +494,8 @@ async function resyncMailbox(artistId, token, conn) {
   }
   return profile.historyId;
 }
-async function processPush(emailAddress, notifHistoryId) {
+async function processPush(emailAddress, notifHistoryId, storage) {
+  let more = false;
   const linked = await sGet(`google_connections?google_email=eq.${encodeURIComponent(emailAddress.toLowerCase())}&select=artist_id`);
   const arts = linked.length ? linked.map(c => ({id:c.artist_id})) : await sGet(`artists?email=eq.${encodeURIComponent(emailAddress)}&select=id`);
   for (const artist of arts) {
@@ -474,20 +503,25 @@ async function processPush(emailAddress, notifHistoryId) {
     const [conn] = await sGet(`google_connections?artist_id=eq.${artistId}&select=refresh_token,history_id,history_synced_at,updated_at`);
     if (!conn) continue;
     const token = await refreshAccessToken(conn.refresh_token);
+    if (storage) {
+      const step = await mailboxStep(managedMailbox, storage, artistId, conn, token, emailAddress);
+      if (step.next) {
+        const patch = { history_id:String(step.next) };
+        if (step.syncedAt || !step.more) patch.history_synced_at = step.syncedAt || new Date().toISOString();
+        const expected = conn.history_id ? 'eq.' + encodeURIComponent(conn.history_id) : 'is.null';
+        await sPatch(`google_connections?artist_id=eq.${artistId}&history_id=${expected}`, patch);
+        await storage.delete(step.completedKey);
+      }
+      more ||= step.more;
+      continue;
+    }
     let next;
     try {
       if (!conn.history_id) next = await resyncMailbox(artistId,token,conn);
       else {
         const history = await gmailHistory(token,conn.history_id);
         const map = await venueContactMap(artistId);
-        for (const id of history.ids) {
-          const full = await gmailGet(token,id); if (!full) continue;
-          if (/mailer-daemon|postmaster/i.test(header(full,'From') || '')) continue;
-          const addresses = ((header(full,'From') || '')+' '+(header(full,'To') || '')).toLowerCase().match(/[\w.+-]+@[\w.-]+/g) || [];
-          const email = addresses.find(address => map[address]);
-          if (email) await applyMessage(map[email],full,email,artistId);
-          else await recordUnmatched(artistId,emailAddress,full);
-        }
+        for (const id of history.ids) await readHistoryMessage(artistId, token, emailAddress, map, id);
         next = history.historyId;
       }
     } catch (e) {
@@ -497,6 +531,16 @@ async function processPush(emailAddress, notifHistoryId) {
     const oldCursor = conn.history_id ? 'eq.'+encodeURIComponent(conn.history_id) : 'is.null';
     await sPatch(`google_connections?artist_id=eq.${artistId}&history_id=${oldCursor}`, { history_id:String(next),history_synced_at:new Date().toISOString() });
   }
+  return more;
+}
+
+async function readHistoryMessage(artistId, token, emailAddress, map, id) {
+  const full = await gmailGet(token,id); if (!full) return;
+  if (/mailer-daemon|postmaster/i.test(header(full,'From') || '')) return;
+  const addresses = ((header(full,'From') || '')+' '+(header(full,'To') || '')).toLowerCase().match(/[\w.+-]+@[\w.-]+/g) || [];
+  const email = addresses.find(address => map[address]);
+  if (email) await applyMessage(map[email],full,email,artistId);
+  else await recordUnmatched(artistId,emailAddress,full);
 }
 
 // POLL path (fallback): scan each connection's pipeline contacts for recent mail.
@@ -512,7 +556,7 @@ async function sweepBounces(artistId, token, map) {
         const isNew = await logActivity({ pipeline_entry_id: entry.id, kind: "system", body: "⚠️ Email bounced — " + email + " doesn’t exist. Fix the contact’s address and re-send.", source: "email_sync", email_message_id: full.id, created_at:new Date(Number(full.internalDate) || Date.now()).toISOString() });
         if (isNew) {
           await sPatch(`pipeline_entries?id=eq.${entry.id}`, { last_activity_at: new Date().toISOString() });
-          notify(artistId, "Email bounced ⚠️", email + " doesn’t exist — fix the address", "/app#entry/" + entry.id).catch(() => {});
+          await notify(artistId, "Email bounced ⚠️", email + " doesn’t exist — fix the address", "/app#entry/" + entry.id).catch(() => {});
           console.log("bounce flagged", entry.id, email);
         }
         break;
@@ -539,11 +583,19 @@ async function pollArtist(artistId, token) {
       await recordUnmatched(artistId, selfEmail, full).catch(() => {});
     }
   } catch (e) { console.error("unmatched backfill", e.message); }
-  for (const [email, entry] of Object.entries(map)) {
-    const msgs = await gmailSearch(token, `(from:${email} OR to:${email}) newer_than:3d`);
-    for (const m of msgs) {
-      const full = await gmailGet(token, m.id);
-      if (full) await applyMessage(entry, full, email, artistId);
+  // Gmail supports OR groups. Query neighboring contacts together so an
+  // otherwise idle pipeline does not use an HTTP request per address.
+  const emails = Object.keys(map);
+  for (let offset = 0; offset < emails.length; offset += 15) {
+    const batch = emails.slice(offset, offset + 15);
+    const terms = batch.flatMap(email => ['from:' + email, 'to:' + email]);
+    const messages = await gmailSearch(token, `{${terms.join(' ')}} newer_than:3d`);
+    for (const message of messages) {
+      const full = await gmailGet(token, message.id);
+      if (!full) continue;
+      const addresses = ['From', 'To', 'Cc', 'Bcc'].flatMap(name =>
+        (header(full, name) || '').toLowerCase().match(/[\w.+-]+@[\w.-]+/g) || []);
+      for (const email of batch.filter(email => addresses.includes(email))) await applyMessage(map[email], full, email, artistId);
     }
   }
 }
@@ -710,12 +762,16 @@ async function refreshToneProfile(artistId, token, force) {
 // ── Web push: VAPID keys self-manage in app_secrets; notify() fans out ──
 let VAPID_PUB = null;
 async function ensureVapid() {
+  if (VAPID_PUB) return;
   const rows = await sGet("app_secrets?id=eq.vapid&select=value");
   let keys = rows.length ? rows[0].value : null;
   if (!keys || !keys.publicKey) {
     keys = webpush.generateVAPIDKeys();
-    const r = await fetch(`${SUPA}/rest/v1/app_secrets`, { method: "POST", headers: { ...sHeaders, Prefer: "resolution=merge-duplicates,return=minimal" }, body: JSON.stringify({ id: "vapid", value: keys }) });
-    console.log("vapid: generated new keypair —", r.ok ? "persisted" : "PERSIST FAILED " + r.status);
+    const r = await fetch(`${SUPA}/rest/v1/app_secrets`, { method: "POST", headers: { ...sHeaders, Prefer: "resolution=ignore-duplicates,return=minimal" }, body: JSON.stringify({ id: "vapid", value: keys }) });
+    if (!r.ok) throw new Error("VAPID key initialization failed (" + r.status + ")");
+    // Another isolate may have inserted its key first. All senders use that key.
+    const [saved] = await sGet("app_secrets?id=eq.vapid&select=value");
+    keys = saved.value;
   } else {
     console.log("vapid: loaded persisted keypair");
   }
@@ -723,6 +779,7 @@ async function ensureVapid() {
   webpush.setVapidDetails("mailto:thenickrains@gmail.com", keys.publicKey, keys.privateKey);
 }
 async function notify(artistId, title, body, url) {
+  if (!VAPID_PUB && platform) await ensureVapid();
   if (!VAPID_PUB) return;
   const subs = await sGet(`push_subscriptions?artist_id=eq.${artistId}&select=endpoint,p256dh,auth`);
   for (const s of subs) {
@@ -819,13 +876,17 @@ const mailProcessor = createMailProcessor({
       site:a.sig_show_website === false ? '' : a.website, logo:/^https:\/\//i.test(a.sig_logo_url || '') ? a.sig_logo_url : '' };
   }
 });
-async function processScheduled() { return mailProcessor.process(); }
+async function processScheduled() {
+  const { enabled, since } = cutover('MAIL_SEND_FROM');
+  if (enabled) await mailProcessor.process(since);
+}
 
 // Due reminders push ONCE (your own promise deserves a buzz — this is
 // exactly the "needs you" bar that sends-confirmations failed).
-async function pushDueReminders() {
+async function pushDueReminders(since) {
   if (!VAPID_PUB) return;
-  const due = await sGet(`pipeline_entries?reminder_at=lte.${encodeURIComponent(new Date().toISOString())}&reminder_pushed=eq.false&select=id,artist_id,reminder_at,reminder_note,venue:venues!pipeline_entries_venue_id_fkey(name),org:orgs(name)&limit=50`);
+  const minimum = since ? '&reminder_at=gte.' + encodeURIComponent(since) : '';
+  const due = await sGet(`pipeline_entries?reminder_at=lte.${encodeURIComponent(new Date().toISOString())}${minimum}&reminder_pushed=eq.false&select=id,artist_id,reminder_at,reminder_note,venue:venues!pipeline_entries_venue_id_fkey(name),org:orgs(name)&limit=50`);
   for (const e of due) {
     const subs = await sGet(`push_subscriptions?artist_id=eq.${e.artist_id}&select=endpoint,p256dh,auth`);
     if (!subs.length) continue;
@@ -848,37 +909,79 @@ async function pushDueReminders() {
       await sPatch(`pipeline_entries?id=eq.${e.id}&reminder_at=eq.${encodeURIComponent(e.reminder_at)}`,{reminder_pushed:true});
   }
 }
+async function runOutbound() {
+  try { await processScheduled(); } catch (e) { console.error("scheduled messages", e.message); }
+  const reminders = cutover('REMINDERS_FROM');
+  if (reminders.enabled) {
+    try { await ensureVapid(); await pushDueReminders(reminders.since); } catch (e) { console.error("reminders", e.message); }
+  }
+}
+
+async function pollConnection(c, task) {
+  let token;
+  try { token = await refreshAccessToken(c.refresh_token); }
+  catch (e) {
+    if (e.oauthCode === 'invalid_grant') await sPatch(`artists?id=eq.${c.artist_id}`, { gmail_connected:false });
+    throw e;
+  }
+  if (task === 'all' || task === 'calendar') {
+    await sPatch(`artists?id=eq.${c.artist_id}`, { gmail_connected:true });
+    await syncCalendar(c.artist_id, token);
+  }
+  if (task === 'all' || task === 'inbox') {
+    if (!c.google_email) {
+      const profile = await mailboxProfile(token);
+      c.google_email = profile.emailAddress.toLowerCase();
+      await sPatch(`google_connections?artist_id=eq.${c.artist_id}`, { google_email:c.google_email });
+    }
+    try { await ensureWatch(c.artist_id, c, token); } catch (e) { console.error("watch error", c.artist_id, e.message); }
+    await handlePush(c.google_email);
+  }
+  if (task === 'all' || task === 'tone') {
+    try { await refreshToneProfile(c.artist_id, token); } catch (e) { console.error('tone error', c.artist_id, e.message); }
+  }
+  if (task === 'all' || task === 'fallback') await pollArtist(c.artist_id, token);
+}
+
+const connectionFields = 'artist_id,refresh_token,history_id,watch_expiry,google_email';
 async function tick() {
+  if (platform) {
+    // Each component gets a separate invocation's CPU and outbound request
+    // budget. In particular, a large Gmail history cannot starve Calendar.
+    const connections = await sGet('google_connections?select=artist_id');
+    const tasks = [platform.runOutbound()];
+    for (const { artist_id } of connections) {
+      const kinds = process.env.INBOX_SYNC_ENABLED === 'true' ? ['calendar', 'inbox', 'tone', 'fallback'] : ['calendar'];
+      for (const kind of kinds) tasks.push(platform.pollConnection(artist_id, kind));
+    }
+    const settled = await Promise.allSettled(tasks);
+    const failed = settled.filter(task => task.status === 'rejected');
+    if (failed.length) throw new Error(failed.length + ' scheduled task(s) failed: ' + failed[0].reason.message);
+    return;
+  }
   try {
-    await processScheduled();
-    try { await pushDueReminders(); } catch (e) { console.error("reminders", e.message); }
-    const conns = await sGet("google_connections?select=artist_id,refresh_token,history_id,watch_expiry,google_email");
+    await runOutbound();
+    const conns = await sGet('google_connections?select=' + connectionFields);
     console.log(new Date().toISOString(), "poll", conns.length, "connection(s)");
-    for (const c of conns) {
-      try {
-        let token;
-        try { token = await refreshAccessToken(c.refresh_token); }
-        catch (e) {
-          console.error("refresh failed", c.artist_id, e.message);
-          if (e.oauthCode === 'invalid_grant') await sPatch(`artists?id=eq.${c.artist_id}`, { gmail_connected: false });
-          // A temporary outage must never destroy the account's refresh token.
-          continue;
-        }
-        await sPatch(`artists?id=eq.${c.artist_id}`, { gmail_connected:true });
-        if (!c.google_email) {
-          const profile = await mailboxProfile(token);
-          c.google_email = profile.emailAddress.toLowerCase();
-          await sPatch(`google_connections?artist_id=eq.${c.artist_id}`, { google_email:profile.emailAddress.toLowerCase() });
-        }
-        try { await ensureWatch(c.artist_id, c, token); } catch (e) { console.error("watch error", c.artist_id, e.message); }
-        try { await refreshToneProfile(c.artist_id, token); } catch (e) { console.error("tone error", c.artist_id, e.message); }
-        await syncCalendar(c.artist_id, token);
-        await handlePush(c.google_email);
-        await pollArtist(c.artist_id, token);
-      } catch (e) { console.error("artist error", c.artist_id, e.message); }
+    for (const conn of conns) {
+      try { await pollConnection(conn, 'all'); }
+      catch (e) { console.error("artist error", conn.artist_id, e.message); }
     }
   } catch (e) { console.error("tick error", e.message); }
 }
+
+const managedMailbox = {
+  historyPage: (token, source) => gmailHistoryPage(token, source, null, 3),
+  profile:mailboxProfile, contacts:venueContactMap, searchPage:gmailSearchPage, readHistoryMessage,
+  ingest:ingestContactHistory, logged:loggedActivities, purgeDrafts,
+  async readInboxMessage(artist, token, email, map, id) {
+    const full = await gmailGet(token, id);
+    if (!full) return;
+    const from = ((header(full,'From') || '').match(/[\w.+-]+@[\w.-]+/) || [''])[0].toLowerCase();
+    if (map[from]) await applyMessage(map[from], full, from, artist);
+    else await recordUnmatched(artist, email, full);
+  },
+};
 
 // ── Intake link readers ─────────────────────────────────
 // Spotify: full artist object (genres!) when client credentials are configured;
@@ -908,7 +1011,7 @@ async function spotifyArtistInfo(url) {
 async function fetchSiteText(url) {
   try {
     if (!url) return null;
-    const html = await safeSiteFetch(url);
+    const html = await (platform ? edgeSiteFetch : safeSiteFetch)(url);
     const text = html
       .replace(/<script[\s\S]*?<\/script>/gi, " ")
       .replace(/<style[\s\S]*?<\/style>/gi, " ")
@@ -922,7 +1025,7 @@ async function fetchSiteText(url) {
 
 // ── /ai/draft: the app asks Gemini to write the outreach (Slice C) ──
 const pulseCache = new Map(); // venueId -> {summary, count, ts}
-const ALLOWED_ORIGINS = ["https://gig.nicholasrains.com", "https://gig-tracker-production.up.railway.app"];
+const ALLOWED_ORIGINS = ["https://gig.nicholasrains.com", "https://gig-collective.pages.dev", "https://gig-tracker-production.up.railway.app"];
 function corsHeaders(req) {
   const o = req.headers.origin || "";
   return {
@@ -1062,7 +1165,7 @@ async function handleAiDraft(req, res, bodyStr) {
   }
 }
 
-const calendarPublisher = createCalendarPublisher({
+const publisherDependencies = {
   get: sGet, patch: sPatch, rpc: sRpc, refresh: refreshAccessToken, user: verifyUser,
   cors: corsHeaders, notify, resolveVenue: (venue, title) => resolveShowVenue(venue, title, PLACES_KEY), googleAccount: mailboxProfile,
   async createState(body) {
@@ -1072,17 +1175,27 @@ const calendarPublisher = createCalendarPublisher({
     });
     if (!response.ok) throw new Error('Could not initialize Calendar publishing state (' + response.status + ')');
   },
-});
+};
+let nodePublisher;
+function publisher() {
+  if (!platform) return nodePublisher;
+  // Per-invocation state. Google/Supabase compare-and-set guards coordinate
+  // overlapping requests without retaining sockets or promises across events.
+  return createCalendarPublisher({ ...publisherDependencies, managed: platform });
+}
 
 // HTTP: health + the Pub/Sub push webhook + AI drafting.
 const workerServer = http.createServer((req, res) => {
   const u = new URL(req.url, "http://x");
   if (req.method === "OPTIONS") { res.writeHead(204, corsHeaders(req)); res.end(); return; }
-  if (calendarPublisher && u.pathname.startsWith('/calendar-publish/')) {
-    void calendarPublisher.route(req, res, u.pathname);
-    return;
+  if (req.method === "GET" && ["/", "/health"].includes(u.pathname)) {
+    res.writeHead(configured ? 200 : 503); res.end(configured ? "ok" : "Worker configuration incomplete"); return;
   }
-  if (req.method === "GET" && u.pathname === "/") { res.writeHead(200); res.end("ok"); return; }
+  if (!configured) { res.writeHead(503, corsHeaders(req)); res.end(JSON.stringify({ error: "Worker configuration incomplete" })); return; }
+  if (u.pathname.startsWith('/calendar-publish/')) {
+    const calendarPublisher = publisher();
+    if (calendarPublisher) { void calendarPublisher.route(req, res, u.pathname); return; }
+  }
   if (req.method === "POST" && u.pathname === "/ai/draft") {
     let body = "";
     req.on("data", (d) => (body += d));
@@ -1117,12 +1230,6 @@ const workerServer = http.createServer((req, res) => {
     return;
   }
   return handleHttp(req, res, u);
-});
-calendarPublisher?.attach(workerServer);
-workerServer.on('close', () => calendarPublisher?.close());
-workerServer.listen(PORT, () => {
-  console.log("Gig worker HTTP on :" + PORT);
-  void calendarPublisher?.start();
 });
 // Google's place types → our venue taxonomy, so "every listing saved as a bar"
 // stops happening. Primary type wins; the types array breaks ties. Returns
@@ -1189,8 +1296,11 @@ function handleHttp(req, res, u) {
     return;
   }
   if (req.method === "GET" && u.pathname === "/push/pubkey") {
-    res.writeHead(200, corsHeaders(req));
-    res.end(JSON.stringify({ key: VAPID_PUB || "" }));
+    ensureVapid().then(() => {
+      res.writeHead(200, corsHeaders(req)); res.end(JSON.stringify({ key: VAPID_PUB }));
+    }).catch(() => {
+      res.writeHead(503, corsHeaders(req)); res.end(JSON.stringify({ error: "Push key unavailable" }));
+    });
     return;
   }
   // ── Intake: derive the artist profile from their links; they only correct it.
@@ -1290,21 +1400,24 @@ function handleHttp(req, res, u) {
       const uid = await verifyUser(req);
       if (!uid) { res.writeHead(401, hdr); res.end(JSON.stringify({ error: "Not signed in" })); return; }
       res.writeHead(202, hdr); res.end(JSON.stringify({ ok: true }));
-      console.log("poke received from", uid.slice(0, 8));
-      try {
-        await processScheduled();
-        const conns = await sGet(`google_connections?artist_id=eq.${uid}&select=refresh_token`);
-        if (conns.length) {
-          const token = await refreshAccessToken(conns[0].refresh_token);
-          await syncCalendar(uid, token);
-          await pollArtist(uid, token); // full sweep: replies, bounces, unmatched backfill
-        }
-      } catch (e) { console.error("poke", e.message); }
+      background((async () => {
+        console.log("poke received from", uid.slice(0, 8));
+        try {
+          await processScheduled();
+          const conns = await sGet(`google_connections?artist_id=eq.${uid}&select=refresh_token`);
+          if (conns.length) {
+            const token = await refreshAccessToken(conns[0].refresh_token);
+            await syncCalendar(uid, token);
+            if (!platform || process.env.INBOX_SYNC_ENABLED === 'true') await pollArtist(uid, token);
+          }
+        } catch (e) { console.error("poke", e.message); }
+      })());
     })();
     return;
   }
   if (req.method === "POST" && u.pathname === "/gmail/push") {
-    if (PUSH_TOKEN && u.searchParams.get("token") !== PUSH_TOKEN) { res.writeHead(403); res.end("forbidden"); return; }
+    if ((platform && !PUSH_TOKEN) || (PUSH_TOKEN && u.searchParams.get("token") !== PUSH_TOKEN)) { res.writeHead(403); res.end("forbidden"); return; }
+    if (platform && process.env.INBOX_SYNC_ENABLED !== 'true') { res.writeHead(503); res.end("Inbox sync paused"); return; }
     let body = "";
     req.on("data", (d) => (body += d));
     req.on("end", () => {
@@ -1314,7 +1427,7 @@ function handleHttp(req, res, u) {
         const data = env.message && env.message.data;
         if (!data) return;
         const decoded = JSON.parse(Buffer.from(data, "base64").toString());
-        if (decoded.emailAddress) handlePush(decoded.emailAddress, decoded.historyId).catch((e) => console.error("push error", e.message));
+        if (decoded.emailAddress) background(handlePush(decoded.emailAddress, decoded.historyId).catch((e) => console.error("push error", e.message)));
       } catch (e) { console.error("push parse error", e.message); }
     });
     return;
@@ -1366,6 +1479,26 @@ function handleHttp(req, res, u) {
   res.writeHead(404, corsHeaders(req)); res.end(JSON.stringify({ error: "not found" }));
 }
 
-console.log("Gig worker up. Poll fallback every", INTERVAL / 60000, "min");
-ensureVapid().catch((e) => console.error("vapid", e.message)).finally(() => { tick(); });
-setInterval(tick, INTERVAL);
+if (require.main === module) {
+  if (!configured) throw new Error("Missing SUPABASE_URL, SUPABASE_SERVICE_KEY, GOOGLE_CLIENT_ID or GOOGLE_CLIENT_SECRET");
+  nodePublisher = createCalendarPublisher(publisherDependencies);
+  nodePublisher?.attach(workerServer);
+  workerServer.on('close', () => nodePublisher?.close());
+  workerServer.listen(PORT, () => {
+    console.log("Gig worker HTTP on :" + PORT);
+    void nodePublisher?.start();
+  });
+  console.log("Gig worker up. Poll fallback every", INTERVAL / 60000, "min");
+  ensureVapid().catch(e => console.error("vapid", e.message)).finally(() => { void tick(); });
+  setInterval(tick, INTERVAL);
+}
+
+module.exports = {
+  workerServer, tick, configured, runOutbound, processPush,
+  async pollArtistTask(artist, task) {
+    const [conn] = await sGet('google_connections?artist_id=eq.' + encodeURIComponent(artist) + '&select=' + connectionFields);
+    if (conn) await pollConnection(conn, task);
+  },
+  setPlatform(hooks) { platform = hooks; },
+  async syncShows(full) { await publisher()?.scheduled(full); },
+};

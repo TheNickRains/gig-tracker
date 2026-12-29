@@ -1,5 +1,7 @@
+const dayFormats = new Map();
 function dayInZone(date, timeZone) {
-  return new Intl.DateTimeFormat('en-CA', { timeZone, year:'numeric',month:'2-digit',day:'2-digit' }).format(date);
+  if (!dayFormats.has(timeZone)) dayFormats.set(timeZone, new Intl.DateTimeFormat('en-CA', { timeZone, year:'numeric',month:'2-digit',day:'2-digit' }));
+  return dayFormats.get(timeZone).format(date);
 }
 function eventDays(event, timeZone, from, until) {
   if (event.status === 'cancelled' || event.transparency === 'transparent' || (event.summary || '').includes('(Gig Collective)')) return [];

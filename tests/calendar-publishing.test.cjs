@@ -184,7 +184,7 @@ test('the direct booking Calendar watch picks up manual creates, notes edits, an
       }
       return [...rows.values()];
     },
-    patch: async (key, patch) => Object.assign(store, patch),
+    patch: async (key, patch) => [Object.assign(store, patch)],
     refresh: async refreshToken => {
       assert.equal(refreshToken, 'existing-booking-grant');
       return 'google-token';
@@ -281,6 +281,114 @@ test('an artist connection for a different Google account never starts a Calenda
   await publisher.start();
   assert.equal(messages.length, 0);
   assert.match(log.mock.calls[0].arguments.join(' '), /connected Google account must be booking/);
+});
+
+function watchHarness(t, channels, respond) {
+  const store = { channels, calendar_id: 'calendar', cursor: 'existing', received: 7, processed: 7 };
+  const registrations = [];
+  const deps = {
+    createState: async () => {}, refresh: async () => 'access',
+    get: async path => path.startsWith('calendar_publish_state') ? [structuredClone(store)] : [],
+    patch: async (path, change) => {
+      const query = new URLSearchParams(path.split('?')[1]);
+      for (const [filter, expected] of query) {
+        if (filter === 'artist_id') continue;
+        const [, position, field] = /^channels->(\d+)(?:->>(id|resourceId))?$/.exec(filter);
+        const entry = store.channels[position];
+        const value = field ? entry?.[field] : entry;
+        if (expected === 'is.null' && value != null) return [];
+        if (expected === 'not.is.null' && value == null) return [];
+        if (expected.startsWith('eq.') && expected.slice(3) !== value) return [];
+      }
+      return [Object.assign(store, structuredClone(change))];
+    },
+    fetch: async (url, req) => {
+      if (!url.endsWith('/watch')) return Response.json({ items: [], nextSyncToken: store.cursor });
+      const request = JSON.parse(req.body);
+      registrations.push(request.address);
+      assert.ok(store.channels.some(channel => channel.id === request.id && channel.address === request.address));
+      if (respond) await respond(request);
+      return Response.json({ resourceId: 'resource', expiration: request.expiration });
+    },
+    rpc: async (name, args) => {
+      assert.equal(name, 'calendar_publish_apply');
+      assert.equal(args.p_expected, store.cursor);
+      assert.deepEqual(args.p_rows, []);
+      return 0;
+    },
+  };
+  function worker(origin) {
+    const publisher = createCalendarPublisher(deps, { SHOW_SYNC_ARTIST_ID: 'artist', SHOW_SYNC_CALENDAR_ID: 'calendar',
+      SHOW_SYNC_GOOGLE_REFRESH_TOKEN: 'grant', SHOW_SYNC_URL: origin });
+    t.after(() => publisher.close());
+    return publisher;
+  }
+  return { store, registrations, worker };
+}
+
+test('a worker moving hosts registers its Calendar webhook once, retains legacy notifications, and supports rollback', async t => {
+  const path = '/calendar-publish/google';
+  const old = 'https://old.example', next = 'https://new.example';
+  const legacy = { id: 'legacy', token: 'old-token', resourceId: 'resource', expiration: Date.now() + 6 * 86400000 };
+  const { store, registrations, worker } = watchHarness(t, [legacy]);
+  for (const origin of [old, next, next, old]) {
+    const publisher = worker(origin);
+    await publisher.start();
+    publisher.close();
+  }
+  assert.deepEqual(registrations, [old + path, next + path]);
+  assert.deepEqual(store.channels[0], legacy);
+  assert.deepEqual(store.channels.slice(1).map(channel => channel.address), registrations);
+  assert.ok(store.channels.every(channel => channel.resourceId));
+  assert.equal(store.received, 7);
+  assert.equal(store.processed, 7);
+});
+
+test('failed callback registration keeps the previous channel and permits a retry', async t => {
+  const old = { id: 'old', token: 'token', address: 'https://old.example/calendar-publish/google',
+    resourceId: 'resource', expiration: Date.now() + 6 * 86400000 };
+  let fail = true;
+  const { store, registrations, worker } = watchHarness(t, [old], async () => {
+    if (fail) throw new Error('Google rejected callback');
+  });
+  const errors = t.mock.method(console, 'error', () => {});
+  const failed = worker('https://new.example');
+  await failed.start();
+  failed.close();
+  assert.match(errors.mock.calls[0].arguments.join(' '), /Google rejected callback/);
+  assert.deepEqual(store.channels, [old]);
+  fail = false;
+  await worker('https://new.example').start();
+  assert.equal(store.channels.length, 2);
+  assert.equal(registrations.length, 2);
+});
+
+test('concurrent workers reserve just one Calendar watch for the same target', async t => {
+  const { registrations, store, worker } = watchHarness(t, []);
+  t.mock.method(console, 'error', () => {});
+  const a = worker('https://worker.example'), b = worker('https://worker.example');
+  await Promise.all([a.start(), b.start()]);
+  assert.equal(registrations.length, 1);
+  assert.equal(store.channels.length, 1);
+  assert.equal(store.channels[0].resourceId, 'resource');
+});
+
+test('an abandoned Calendar watch reservation expires and the worker can take over', async t => {
+  const now = Date.now();
+  const clock = t.mock.method(Date, 'now', () => now);
+  const address = 'https://worker.example/calendar-publish/google';
+  const abandoned = { id: 'inflight', token: 'old-token', address, expiration: now + 60000 };
+  const { store, registrations, worker } = watchHarness(t, [abandoned]);
+  t.mock.method(console, 'error', () => {});
+  const recovering = worker('https://worker.example');
+  await recovering.start();
+  assert.deepEqual(registrations, []);
+  assert.deepEqual(store.channels, [abandoned]);
+  clock.mock.mockImplementation(() => now + 60001);
+  await recovering.start();
+  assert.deepEqual(registrations, [address]);
+  assert.equal(store.channels.length, 1);
+  assert.equal(store.channels[0].resourceId, 'resource');
 });
 
 async function waitFor(predicate) {

@@ -12,7 +12,7 @@ const CLOCK_VALUE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 const CONTROL_ACTIONS = ['click', 'fill', 'select', 'press'];
 const ROLES = new Set(['button', 'link', 'textbox', 'searchbox', 'combobox', 'spinbutton', 'checkbox', 'radio',
   'option', 'tab', 'menuitem', 'menuitemcheckbox', 'gridcell', 'switch']);
-const REVIEW_SIGN_IN = 'Open the private Railway browser viewer. Sign in as Nick Rains, leave the artist dashboard tab open, then click Retry Bandsintown.';
+const REVIEW_SIGN_IN = 'Open the private Bandsintown browser viewer. Sign in as Nick Rains, leave the artist dashboard tab open, then click Retry Bandsintown.';
 
 function isNewEvent(page) {
   const url = new URL(page.url());
@@ -431,8 +431,8 @@ function createHostedOperator(env = process.env, dependencies = {}) {
   if (!key) throw new Error('Set GEMINI_API_KEY on the hosted browser runner.');
   const model = env.SHOW_SYNC_BROWSER_MODEL || env.GEMINI_MODEL || 'gemini-2.5-flash';
   if (!/^gemini-[\w.-]+$/.test(model)) throw new Error('Set a valid hosted browser model.');
-  const connect = dependencies.connect || (() =>
-    require('playwright-core').chromium.connectOverCDP(endpoint, { timeout: 12000 }));
+  const connect = dependencies.connect;
+  if (typeof connect !== 'function') throw new Error('Configure the hosted browser connection.');
   const request = dependencies.fetch || fetch;
   const lookup = dependencies.lookupPublishedEvent || lookupPublishedEvent;
   const inspect = dependencies.inspectSubmission || inspectSubmission;
@@ -485,8 +485,8 @@ function createHostedOperator(env = process.env, dependencies = {}) {
     const storedId = job.bandsintown_id == null ? null : String(job.bandsintown_id);
     if (storedId !== null && !/^\d{1,30}$/.test(storedId)) return review('Check the stored Bandsintown event ID.');
     const target = storedId ? new URL(ARTIST_PATH + '/events/' + storedId + '?version=single-page', entry).href : entry;
-    if (!browser?.isConnected()) browser = await connect();
-    const context = browser.contexts()[0];
+    if (!browser?.isConnected()) browser = await connect(endpoint);
+    const context = dependencies.context || browser.contexts()[0];
     if (!context) return review('Restart the hosted browser runner, then retry this show.');
     // A login can live in tab-scoped storage. Keep the operator's dashboard
     // page intact across jobs and prefer it to any leftover sign-in tab.
@@ -723,4 +723,4 @@ function createHostedOperator(env = process.env, dependencies = {}) {
   };
 }
 
-module.exports = { browserAction, createHostedOperator, dashboardUrl, eventId, inspectSubmission, preparePublicDetails, publishedReceipt, setNewEventStartTime: setEventStartTime };
+module.exports = { browserAction, createHostedOperator, dashboardUrl, eventId, inspectSubmission, isArtistPage, preparePublicDetails, publishedReceipt, setNewEventStartTime: setEventStartTime, ENTRY };

@@ -31,7 +31,8 @@ function harness(t, rows, settings = {}) {
   t.mock.method(global, 'clearTimeout', timer => { pending.delete(timer); });
   for (const row of rows) row.updated_at = new Date().toISOString();
   const calls = { feed: 0, google: 0, queries: [], updates: [], events: [] };
-  const state = { calendar_id: 'calendar', channels: [{ expiration: Date.now() + 7 * 86400000, resourceId: 'active' }],
+  const state = { calendar_id: 'calendar', channels: [{ expiration: Date.now() + 7 * 86400000,
+    address: 'https://worker.example/calendar-publish/google', resourceId: 'active' }],
     cursor: 'known', processed: 0, received: 0 };
   function selected(path) {
     const query = new URLSearchParams(path.split('?')[1]);

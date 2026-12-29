@@ -1,11 +1,12 @@
 // Minimal zero-dependency static server for the Gig Collective app.
 // Serves ./app, but generates /config.js from environment variables so the
-// (public) Supabase keys live in Railway's env, not in git. Falls back to the
+// public Supabase configuration and worker URL come from the host. Falls back to the
 // on-disk app/config.js for local dev when the env vars aren't set.
 
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
+const { publicConfigScript, publicOrigin } = require("./scripts/pages/public-config.cjs");
 
 const ROOT = path.join(__dirname, "app");
 const PORT = process.env.PORT || 8000;
@@ -25,11 +26,14 @@ function configJs() {
   const url = process.env.SUPABASE_URL;
   const key = process.env.SUPABASE_ANON_KEY;
   if (url && key) {
-    return `window.GIG_CONFIG = ${JSON.stringify({ SUPABASE_URL: url, SUPABASE_ANON_KEY: key })};\n`;
+    return publicConfigScript(process.env);
   }
   // Local dev fallback: serve the git-ignored file if it exists.
   try {
-    return fs.readFileSync(path.join(ROOT, "config.js"), "utf8");
+    const local = fs.readFileSync(path.join(ROOT, "config.js"), "utf8");
+    if (!process.env.WORKER_PUBLIC_URL) return local;
+    const origin = publicOrigin(process.env.WORKER_PUBLIC_URL, 'WORKER_PUBLIC_URL');
+    return `${local}\nwindow.GIG_CONFIG.WORKER_URL = ${JSON.stringify(origin)};\n`;
   } catch {
     return "window.GIG_CONFIG = { SUPABASE_URL: '', SUPABASE_ANON_KEY: '' };\n";
   }
@@ -55,8 +59,11 @@ http
     if (urlPath.includes('\0')) { res.writeHead(400); res.end('Invalid URL'); return; }
 
     if (urlPath === "/config.js") {
+      let script;
+      try { script = configJs(); }
+      catch { res.writeHead(500, { 'Cache-Control': 'no-store' }); res.end('Invalid public configuration'); return; }
       res.writeHead(200, { "Content-Type": TYPES[".js"], "Cache-Control": "no-store" });
-      res.end(configJs());
+      res.end(script);
       return;
     }
 
@@ -72,6 +79,7 @@ http
 
     fs.readFile(filePath, (err, data) => {
       if (err) {
+        if (path.extname(urlPath)) { res.writeHead(404); res.end('Not found'); return; }
         // Unknown route -> public landing page.
         fs.readFile(path.join(ROOT, "landing.html"), (e2, idx) => {
           if (e2) {
