@@ -263,6 +263,26 @@ test('the direct booking Calendar watch picks up manual creates, notes edits, an
   await waitFor(() => store.processed === 4);
   assert.equal(rows.get(event.id).operation, 'remove');
   assert.ok(calls.every(url => url === eventsUrl + '/watch' || url.startsWith(eventsUrl + '?')));
+
+  // A full watch renewal can replay the entire Calendar deletion backlog.
+  const future = { title: 'Show', venue: 'Place', city: 'Miami', date: '2090-12-02',
+    time: '22:00', timeZone:'America/New_York', showAt:'2090-12-03T03:00:00Z' };
+  const historical = { ...future, date:'2000-12-02', showAt:'2000-12-03T03:00:00Z' };
+  const published = (id, listing) => ({ event_id:id, listing, operation:'upsert',status:'published',bandsintown_id:'1234' });
+  const past = published('past', historical), seriesPast = { ...published('child', historical), series_id:'master' };
+  const held = { ...published('held', null), operation:'remove',status:'review', revision:'held-revision' };
+  rows.clear();
+  for (const row of [past, seriesPast, held, published('cancel', future), published('lostDate', null)]) rows.set(row.event_id, row);
+  changes = ['past','master','held','cancel','lostDate'].map(id => ({id,status:'cancelled'}));
+  version++;
+  assert.equal(await post('/calendar-publish/reconcile', { 'test-user':'artist' }), 202);
+  await waitFor(() => store.cursor === 'cursor' + version);
+  assert.equal(rows.get('past'), past);
+  assert.equal(rows.get('child'), seriesPast);
+  assert.equal(rows.get('held'), held);
+  assert.deepEqual(rows.get('cancel').listing, { ...future, calendarRemoval:'cancelled' });
+  assert.equal(rows.get('cancel').issue, null);
+  assert.match(rows.get('lostDate').issue, /original show date/);
 });
 
 test('an artist connection for a different Google account never starts a Calendar watch', async t => {
@@ -398,3 +418,32 @@ async function waitFor(predicate) {
   }
   assert.fail('The durable notification was not processed');
 }
+
+test('only the owner can approve the displayed removal revision with its dated receipt', async t => {
+  const good = { operation:'remove',revision:'a9b92003-bbdc-4af1-833b-c8c1ce1304e2',bandsintown_id:'1234',
+    listing:{calendarRemoval:'cancelled',showAt:'2090-01-01T21:00:00Z',date:'2090-01-01',time:'21:00',timeZone:'UTC'} };
+  let job = good;
+  const patches = [];
+  const publisher = createCalendarPublisher({ user:async req=>req.headers.owner, cors:()=>({}),
+    get:async path=>path.startsWith('calendar_publish_state')?[{calendar_id:'booking@nickrainsmusic.com'}]:[job],
+    patch:async (path, data)=>{ patches.push({path,data}); return [data]; }
+  },{SHOW_SYNC_ARTIST_ID:'artist',SHOW_SYNC_LIVE:'true',SHOW_SYNC_RUNNER_TOKEN:'runner-secret-long-enough-for-testing',SHOW_SYNC_URL:'https://worker.example'});
+  t.after(()=>publisher.close());
+  async function retry(revision, owner='artist') {
+    const pathname = '/calendar-publish/retry';
+    const req = {method:'POST',headers:{owner},url:pathname+'?event=show'+(revision?'&revision='+revision:'')};
+    const res = { writeHead(code) { this.code = code; }, end() {} };
+    await publisher.route(req,res,pathname); return res.code;
+  }
+  assert.equal(await retry(good.revision,'other'),403);
+  assert.equal(await retry(),409);
+  assert.equal(await retry('older-revision'),409);
+  for (const fields of [{listing:null},{bandsintown_id:null},{listing:{...good.listing, calendarRemoval:undefined}},
+      {listing:{...good.listing,date:'2001-01-01',showAt:'2001-01-01T21:00:00Z'}}]) {
+    job = {...good,...fields}; assert.equal(await retry(good.revision),409);
+  }
+  assert.deepEqual(patches,[]);
+  job = good; assert.equal(await retry(good.revision),202);
+  assert.equal(patches[0].data.status,'pending'); assert.ok(patches[0].path.includes('revision=eq.'+good.revision));
+  job = {...good, operation:'upsert'}; assert.equal(await retry(),202);
+});

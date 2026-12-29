@@ -34,6 +34,12 @@ function localStart(event, timeZone) {
   }
 }
 
+function futureRemoval(listing, now = Date.now()) {
+  if (!listing?.timeZone || !['cancelled', 'ineligible', 'absent'].includes(listing.calendarRemoval)) return false;
+  const at = Date.parse(listing.showAt);
+  return at > now && localStart({ datetime: new Date(at).toISOString() }, listing.timeZone) === listing.date + 'T' + listing.time;
+}
+
 function hasExpectedPlace(event, listing, knownId) {
   const venue = event.venue;
   const address = venueStreet(listing.address);
@@ -78,12 +84,13 @@ function eventDescription(listing) {
   return [notes, details.join('\n')].filter(Boolean).join('\n\n');
 }
 
-function missingDetails(event, listing) {
+function missingDetails(event, listing, identityOnly) {
   const different = [];
   const venue = event.venue;
   if (!venueIsMapped({ venueId: venue.id, placeId: venue.place_id, latitude: venue.latitude, longitude: venue.longitude })) {
     different.push('mapped venue');
   }
+  if (identityOnly) return different;
   if (!eventTitleMatches(event.title, event.venue.name, listing)) different.push('event name');
   const description = String(event.description || '').trim();
   const includesDetails = description === eventDescription(listing);
@@ -104,7 +111,7 @@ function isArtistEvent(event) {
     (!event.artist?.id || String(event.artist.id) === ARTIST_ID) && /^\d{1,30}$/.test(event.id));
 }
 
-function matchPublishedEvents(events, listing, expectedId) {
+function matchPublishedEvents(events, listing, expectedId, { identityOnly = false } = {}) {
   if (!Array.isArray(events) || !listing || !/^\d{4}-\d{2}-\d{2}$/.test(listing.date) ||
       !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(listing.time) || !listing.venue || !listing.city) return unavailable();
   const start = listing.date + 'T' + listing.time;
@@ -142,7 +149,7 @@ function matchPublishedEvents(events, listing, expectedId) {
   if (!candidates.size) return { status: 'missing' };
   if (candidates.size > 1) return { status: 'conflict', issue: 'Bandsintown has multiple listings for this show.' };
   const [[id, event]] = candidates;
-  const different = missingDetails(event, listing);
+  const different = missingDetails(event, listing, identityOnly && expectedId === id);
   return different.length ? { status: 'needs-update', id, issue: 'Verify the ' + different.join(', ') + ' on the existing listing.' } : { status: 'matched', id };
 }
 
@@ -183,18 +190,18 @@ async function fetchPublishedEvents({ fetch: request = fetch, signal, appId = WI
   }
 }
 
-async function lookupPublishedEvent(listing, { expectedId, ...options } = {}) {
+async function lookupPublishedEvent(listing, { expectedId, identityOnly, ...options } = {}) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(listing?.date)) return unavailable();
   const today = new Date().toISOString().slice(0, 10);
   const events = await fetchPublishedEvents({ ...options, date: listing.date < today ? 'all' : 'upcoming' });
-  const aggregate = matchPublishedEvents(events, listing, expectedId);
+  const aggregate = matchPublishedEvents(events, listing, expectedId, { identityOnly });
   if (aggregate.status !== 'missing' && aggregate.status !== 'unavailable') return aggregate;
   // The upcoming feed can lag while a narrower date-range query already
   // contains the new show. Check both before authorizing another creation.
   const window = await fetchPublishedEvents({ ...options, dates: [listing.date] });
-  const result = matchPublishedEvents(window, listing, expectedId);
+  const result = matchPublishedEvents(window, listing, expectedId, { identityOnly });
   if (result.status === 'missing' && aggregate.status === 'unavailable') return unavailable();
   return result;
 }
 
-module.exports = { fetchPublishedEvents, lookupPublishedEvent, matchPublishedEvents, eventTitleMatches, eventDescription, calendarVenueName, UNCERTAIN_SAVE_ISSUE };
+module.exports = { fetchPublishedEvents, futureRemoval, lookupPublishedEvent, matchPublishedEvents, eventTitleMatches, eventDescription, calendarVenueName, UNCERTAIN_SAVE_ISSUE };

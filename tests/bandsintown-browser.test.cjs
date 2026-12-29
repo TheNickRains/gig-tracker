@@ -368,16 +368,29 @@ test('a stored receipt can corroborate an omitted venue ID against the same mapp
   assert.equal((await run({ status: 'needs-update', id: '1234' })).status, 'review');
 });
 
-test('stored removals require an exact dashboard confirmation; a redirect alone proves nothing', async () => {
-  const deleted = hostedFixture({ onModel: () => ({ action: 'click', role: 'button', name: 'Delete' }) });
-  assert.deepEqual(await deleted.run({ operation: 'remove', bandsintown_id: '1234' }), { status: 'verified' });
+test('stored removals require an independently matched upcoming show and exact dashboard confirmation', async () => {
+  const calendarShow = { ...listing, date: '2090-11-27', timeZone: 'UTC', showAt: '2090-11-27T19:00:00Z', calendarRemoval: 'cancelled' };
+  const job = { operation: 'remove', bandsintown_id: '1234' };
+  const feeds = [{ status: 'matched', id: '1234' }];
+  const deleted = hostedFixture({ calendarShow, feeds, onModel: () => ({ action: 'click', role: 'button', name: 'Delete' }) });
+  assert.deepEqual(await deleted.run(job), { status: 'verified' });
   assert.deepEqual(deleted.calls.actions, ['Delete']);
-  const redirected = hostedFixture({ onLoad: (_target, setUrl) => setUrl(upcoming) });
-  assert.equal((await redirected.run({ operation: 'remove', bandsintown_id: '1234' })).status, 'review');
-  assert.deepEqual(redirected.calls.actions, []);
-  const wrong = hostedFixture({ onLoad: (_target, setUrl) => setUrl(artist + '/events/2222') });
-  assert.equal((await wrong.run({ operation: 'remove', bandsintown_id: '1234' })).status, 'review');
-  assert.deepEqual(wrong.calls.actions, []);
+  for (const target of [upcoming, artist + '/events/2222']) {
+    const redirected = hostedFixture({ calendarShow, feeds, onLoad: (_target, setUrl) => setUrl(target) });
+    assert.equal((await redirected.run(job)).status, 'review');
+    assert.deepEqual(redirected.calls.actions, []);
+  }
+  for (const evidence of [{ status: 'matched', id: '9999' }, { status: 'missing' }, { status: 'needs-update', id: '1234' }]) {
+    const uncertain = hostedFixture({ calendarShow, feeds: [evidence] });
+    assert.equal((await uncertain.run(job)).status, 'review');
+    assert.deepEqual(uncertain.calls.actions, []);
+  }
+  for (const invalid of [null, {...calendarShow, calendarRemoval: undefined}, {...calendarShow, showAt:'2000-11-27T19:00:00Z', date:'2000-11-27'}, {...calendarShow, time:'23:00'}]) {
+    const expired = hostedFixture();
+    assert.equal((await expired.run({ ...job, listing: invalid })).status, 'review');
+    assert.deepEqual(expired.calls.actions, []);
+    assert.equal(expired.calls.reads, 0);
+  }
 });
 
 test('a missing show opens its exact single-page form despite an obstructed Add Event button', async () => {

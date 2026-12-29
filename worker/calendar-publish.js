@@ -1,7 +1,7 @@
 const { randomUUID, timingSafeEqual } = require('node:crypto');
 const { WebSocketServer, WebSocket } = require('ws');
 const { desired, projectEvent, recurrenceEnd } = require('./calendar-publish-data');
-const { fetchPublishedEvents, matchPublishedEvents, UNCERTAIN_SAVE_ISSUE } = require('./bandsintown-published');
+const { fetchPublishedEvents, futureRemoval, matchPublishedEvents, UNCERTAIN_SAVE_ISSUE } = require('./bandsintown-published');
 
 const DAY = 86400000;
 const filtered = (key, value) => key + '=eq.' + encodeURIComponent(value);
@@ -171,7 +171,12 @@ function createCalendarPublisher(deps, env = process.env) {
       return places.get(key);
     };
     const project = new Map();
-    const existing = await deps.get(showsPath + '&select=event_id,series_id,listing,status,bandsintown_id&order=event_id.asc');
+    const removalReasons = new Map();
+    function record(row, reason) {
+      project.set(row.event_id, row);
+      if (row.operation === 'remove') removalReasons.set(row.event_id, reason);
+    }
+    const existing = await deps.get(showsPath + '&select=event_id,series_id,listing,operation,status,bandsintown_id&order=event_id.asc');
     const byId = new Map(existing.map(row => [row.event_id, row]));
     const bySeries = new Map();
     for (const row of existing) {
@@ -191,12 +196,12 @@ function createCalendarPublisher(deps, env = process.env) {
       const occurrences = new Set();
       for (const occurrence of exceptions.items) {
         occurrences.add(occurrence.id);
-        project.set(occurrence.id, await projectEvent(occurrence, options));
+        record(await projectEvent(occurrence, options), occurrence.status === 'cancelled' ? 'cancelled' : 'ineligible');
       }
       for (const old of bySeries.get(event.id) || []) {
         if (!occurrences.has(old.event_id) && Date.parse(old.listing?.showAt) > now &&
           (!end || Date.parse(old.listing?.showAt) < Date.parse(end))) {
-          project.set(old.event_id, desired({ id: old.event_id, recurringEventId: event.id }, 'remove'));
+          record(desired({ id: old.event_id, recurringEventId: event.id }, 'remove'), 'absent');
         }
       }
     }
@@ -205,27 +210,37 @@ function createCalendarPublisher(deps, env = process.env) {
       if (event.status === 'cancelled') {
         for (const old of bySeries.get(event.id) || []) {
           if (old.bandsintown_id || Date.parse(old.listing?.showAt) > now || old.status === 'working') {
-            project.set(old.event_id, desired({ id: old.event_id, recurringEventId: event.id }, 'remove'));
+            record(desired({ id: old.event_id, recurringEventId: event.id }, 'remove'), 'cancelled');
           }
         }
         if (byId.has(event.id)) {
-          project.set(event.id, desired(event, 'remove'));
+          record(desired(event, 'remove'), 'cancelled');
         }
       } else if (!event.recurrence?.length && !project.has(event.id)) {
         if (!byId.has(event.id) && Date.parse(event.start?.dateTime) <= now) continue;
-        project.set(event.id, await projectEvent(event, options));
+        record(await projectEvent(event, options), 'ineligible');
       }
     }
 
     if (full) {
       for (const old of existing) {
         if (!project.has(old.event_id) && Date.parse(old.listing?.showAt) > now) {
-          project.set(old.event_id, desired({ id: old.event_id, recurringEventId: old.series_id }, 'remove'));
+          record(desired({ id: old.event_id, recurringEventId: old.series_id }, 'remove'), 'absent');
         }
       }
     }
     const rows = [...project.values()].flatMap(row => {
       const old = byId.get(row.event_id);
+      // An uninterrupted cancellation keeps its existing revision, including an operator's hold.
+      if (row.operation === 'remove' && old?.operation === 'remove' && old.status !== 'preview') return [];
+      if (row.operation !== 'upsert' && old?.bandsintown_id && Date.parse(old.listing?.showAt) <= now) return [];
+      if (row.operation === 'remove' && (old?.bandsintown_id || old?.status === 'working')) {
+        const event = { id: row.event_id, recurringEventId: row.series_id || old.series_id, htmlLink: row.calendar_link };
+        const listing = { ...old.listing, calendarRemoval: removalReasons.get(row.event_id) };
+        if (row.listing?.exclusion) listing.exclusion = row.listing.exclusion;
+        return [desired(event, 'remove', listing, futureRemoval(listing, now) ? null :
+          'Check the original show date in Bandsintown before removing this listing. Calendar has no verified upcoming performance time.')];
+      }
       if (row.operation === 'upsert' || old?.bandsintown_id || old?.status === 'working') return [row];
       if (row.listing?.exclusion) return [desired({ id: row.event_id, recurringEventId: row.series_id,
         htmlLink: row.calendar_link }, 'ignore', row.listing)];
@@ -460,11 +475,13 @@ function createCalendarPublisher(deps, env = process.env) {
       if (pathname === '/calendar-publish/retry') {
         if (!live || await deps.user(req) !== artist) return response(req, res, 403);
         await state();
-        const event = new URL(req.url, address).searchParams.get('event');
+        const params = new URL(req.url, address).searchParams;
+        const event = params.get('event');
         if (!/^[\w-]{1,512}$/.test(event || '') || (pilot && event !== pilot)) return response(req, res, 400);
         const path = showsPath + '&' + filtered('event_id', event) + '&status=eq.review';
         const [job] = await deps.get(path + '&select=revision,operation,listing,bandsintown_id&limit=1');
-        if (!job || job.listing?.validationIssue || (job.operation === 'remove' && !job.bandsintown_id)) {
+        if (!job || job.listing?.validationIssue || (job.operation === 'remove' &&
+            (!/^\d{1,30}$/.test(job.bandsintown_id || '') || !futureRemoval(job.listing) || params.get('revision') !== job.revision))) {
           return response(req, res, 409, { error: 'Resolve this issue in Calendar or Bandsintown first' });
         }
         const changed = await deps.patch(path + '&' + filtered('revision', job.revision), {
