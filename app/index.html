@@ -244,6 +244,9 @@
 
 
   /* ── Show publishing ── */
+  #removal-bookmark { margin-bottom: 16px; }
+  #removal-bookmark[hidden] { display: none; }
+  #removal-bookmark > * + * { margin-top: 8px; }
   .publishing-inbox { margin-top: 18px; padding: 0; }
   .publishing-inbox[hidden], .publishing-inbox [hidden] { display: none; }
   .publishing-summary { display: flex; align-items: center; gap: 10px; padding: 13px 16px; cursor: pointer; list-style: none; }
@@ -1176,6 +1179,13 @@
 
   <!-- CALENDAR -->
   <div class="screen" id="screen-calendar">
+    <section class="card" id="removal-bookmark" aria-labelledby="removal-heading" hidden>
+      <h2 class="publishing-heading" id="removal-heading">Review Bandsintown removals</h2>
+      <p class="publishing-meta" id="removal-counts" role="status"></p>
+      <details><summary>Shows in this link</summary><ul class="publishing-list" id="removal-list"></ul></details>
+      <button type="button" class="publishing-button" id="removal-approve" onclick="approvePinnedRemovals()" disabled>Approve removals</button>
+      <p class="publishing-meta" id="removal-feedback" role="status"></p>
+    </section>
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px">
       <div class="page-title" style="margin-bottom:0">Calendar</div>
       <div style="display:flex;gap:6px;align-items:center">
@@ -1463,6 +1473,12 @@ function applyRoute(){
   var h = (location.hash || '').replace(/^#/, '') || 'home';
   APPLYING_ROUTE = true;
   try {
+    if (h.startsWith('calendar/removals/')) {
+      if (currentScreen !== 'calendar') go('calendar');
+      openRemovalBookmark(h.slice('calendar/removals/'.length));
+      return;
+    }
+    if (removalBatch) closeRemovalBookmark();
     if (h.indexOf('entry/') === 0) {
       var u = h.slice(6), idx = -1;
       pipeline.forEach(function(p, i){ if (p.uuid === u) idx = i; });
@@ -4252,6 +4268,145 @@ function setPublishingFilter(filter){
   publishingLimit = 12;
   loadPublishingInbox();
 }
+// Pinned Bandsintown removals
+var removalBatch = null;
+function parseRemovalBookmark(payload) {
+  if (typeof payload !== 'string' || !payload || payload.length > 5100) return null;
+  var pairs = payload.split(','), seen = new Set(), pins = [];
+  if (pairs.length > 75) return null;
+  for (var pair of pairs) {
+    var match = /^([1-9]\d{0,29})\.([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(pair);
+    if (!match || seen.has(match[1])) return null;
+    seen.add(match[1]);
+    pins.push({id:match[1],revision:match[2].toLowerCase()});
+  }
+  return pins;
+}
+function currentRemovalDate(show) {
+  var date = new Date(show.showAt);
+  if (!(date.getTime() > Date.now()) || !show.timeZone) return false;
+  try {
+    var parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', {timeZone:show.timeZone,year:'numeric',month:'2-digit',
+      day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).formatToParts(date).map(p => [p.type,p.value]));
+    return show.date === parts.year+'-'+parts.month+'-'+parts.day && show.time === parts.hour+':'+parts.minute;
+  } catch { return false; }
+}
+function classifyRemovalPin(pin, rows, mode) {
+  var matches = rows.filter(row => String(row.bandsintown_id) === pin.id);
+  if (matches.length !== 1 || matches[0].operation !== 'remove') return {kind:'stale'};
+  var row = matches[0];
+  if (row.status === 'pending' || row.status === 'working') return {kind:'queued',row};
+  if (row.status === 'removed') return {kind:'removed',row};
+  if (row.status !== 'review' || row.revision !== pin.revision) return {kind:'stale',row};
+  var show = row.listing || {};
+  var ready = mode === 'live' && /^[\w-]{1,512}$/.test(row.event_id || '') && !show.validationIssue &&
+    ['cancelled','ineligible','absent'].includes(show.calendarRemoval) && currentRemovalDate(show);
+  return {kind:ready ? 'ready' : 'held',row};
+}
+function currentRemovalBookmark(batch) {
+  return removalBatch === batch && ME === batch.owner && location.hash === '#calendar/removals/' + batch.payload;
+}
+function renderRemovalBookmark(batch) {
+  if (!currentRemovalBookmark(batch)) return;
+  var counts = {ready:0,queued:0,removed:0,stale:0,held:0};
+  var labels = {ready:'Ready to approve',queued:'Already queued',removed:'Removed',stale:'Changed or unavailable',held:'Held for review'};
+  var list = batch.items.map(function(item){
+    counts[item.kind]++;
+    var show = item.row?.listing || {};
+    return '<li class="publishing-row"><strong>'+esc(show.venue || show.title || 'Bandsintown event '+item.pin.id)+'</strong>' +
+      '<p class="publishing-meta">'+esc([show.date,show.time,show.timeZone,labels[item.kind]].filter(Boolean).join(' · '))+'</p>' +
+      '<a class="publishing-link" href="https://www.bandsintown.com/e/'+item.pin.id+'" target="_blank" rel="noopener noreferrer">Bandsintown '+item.pin.id+'</a></li>';
+  }).join('');
+  document.getElementById('removal-list').innerHTML = list;
+  document.getElementById('removal-counts').textContent = batch.items.length ? Object.keys(counts).filter(k=>counts[k]).map(k=>labels[k]+' ('+counts[k]+')').join(' · ') : '';
+  document.getElementById('removal-feedback').textContent = batch.note;
+  var button = document.getElementById('removal-approve');
+  button.textContent = batch.busy ? 'Queuing removals…' : counts.ready ? 'Approve '+counts.ready+' Bandsintown removal'+(counts.ready===1?'':'s') : 'Approve removals';
+  button.disabled = batch.busy || !batch.checked || !counts.ready;
+}
+function closeRemovalBookmark(){
+  removalBatch = null;
+  document.getElementById('removal-bookmark').hidden = true;
+}
+async function readRemovalBookmark(batch, session) {
+  if (!session || session.user?.id !== batch.owner) throw new Error('owner');
+  var [status, records] = await Promise.all([
+    fetch(WORKER_URL+'/calendar-publish/status',{method:'POST',cache:'no-store',headers:{Authorization:'Bearer '+session.access_token}}),
+    sb.from('calendar_publish_shows').select('event_id,revision,operation,status,listing,bandsintown_id',{count:'exact'})
+      .eq('artist_id',batch.owner).in('bandsintown_id',batch.pins.map(pin=>pin.id))
+  ]);
+  if (status.status === 401 || status.status === 403) throw new Error('owner');
+  if (!status.ok || records.error || !Array.isArray(records.data) || records.count !== records.data.length) throw new Error('read');
+  var {mode} = await status.json();
+  if (!currentRemovalBookmark(batch)) return;
+  batch.items = batch.pins.map(function(pin) {
+    var entry = classifyRemovalPin(pin,records.data,mode);
+    if (entry.kind === 'ready' && batch.accepted.has(pin.id)) entry.kind = 'queued';
+    return {pin,...entry};
+  });
+  batch.checked = true;
+  return mode;
+}
+function removalReadFailure(error) {
+  return error.message === 'owner' ? 'Sign in to Gig Collective with the publishing account and reopen this link.' :
+    'Could not verify the current removal list. Reload this page to check again.';
+}
+async function openRemovalBookmark(payload) {
+  if (!ME || (removalBatch?.owner === ME && removalBatch.payload === payload)) return;
+  var batch = {owner:ME,payload,pins:parseRemovalBookmark(payload),items:[],accepted:new Set(),busy:false,checked:false,note:'Checking these shows…'};
+  removalBatch = batch;
+  document.getElementById('removal-bookmark').hidden = false;
+  if (!batch.pins) batch.note = 'This removal link is invalid. Open the original link.';
+  renderRemovalBookmark(batch);
+  if (!batch.pins) return;
+  try {
+    var session = (await sb.auth.getSession()).data.session;
+    var mode = await readRemovalBookmark(batch,session);
+    batch.note = mode === 'live' ? 'Approving queues the eligible shows for removal from Bandsintown.' : 'Batch approval requires automatic publishing.';
+  } catch(error) { batch.note = removalReadFailure(error); }
+  renderRemovalBookmark(batch);
+}
+async function approvePinnedRemovals(){
+  var batch = removalBatch;
+  if (!batch || !currentRemovalBookmark(batch) || !batch.checked || batch.busy) return;
+  var offered = batch.items.filter(item => item.kind === 'ready');
+  if (!offered.length) return;
+  batch.busy = true;
+  batch.checked = false;
+  batch.note = 'Checking the latest revisions…';
+  renderRemovalBookmark(batch);
+  var accepted = 0, changed = 0, interrupted = false;
+  try {
+    var session = (await sb.auth.getSession()).data.session;
+    await readRemovalBookmark(batch,session);
+    var eligible = new Map(batch.items.filter(item=>item.kind==='ready').map(item=>[item.pin.id,item.row.event_id]));
+    for (var item of offered) {
+      if (!currentRemovalBookmark(batch)) return;
+      if (eligible.get(item.pin.id) !== item.row.event_id) continue;
+      var params = new URLSearchParams({event:item.row.event_id,revision:item.pin.revision,receipt:item.pin.id});
+      try {
+        var reply = await fetch(WORKER_URL+'/calendar-publish/retry?'+params, {method:'POST',cache:'no-store',headers:{Authorization:'Bearer '+session.access_token}});
+        if (reply.status === 409) { changed++; continue; }
+        if (reply.status !== 202) { interrupted=true; break; }
+        batch.accepted.add(item.pin.id);
+        accepted++;
+      } catch { interrupted=true; break; }
+    }
+    if (!currentRemovalBookmark(batch)) return;
+    batch.checked = false;
+    await readRemovalBookmark(batch,session);
+    batch.note = accepted+' queued in this approval.'+(changed?' '+changed+' changed while queuing.':'')+
+      (interrupted?' The request was interrupted. Review the refreshed list before trying again.':'');
+  } catch(error) {
+    batch.checked = false;
+    batch.note = (accepted ? accepted+' queued in this approval. ' : '') + removalReadFailure(error);
+  } finally {
+    batch.busy=false;
+    renderRemovalBookmark(batch);
+  }
+}
+// End pinned Bandsintown removals
+
 function showMorePublishing(){
   publishingLimit += 12;
   loadPublishingInbox();
