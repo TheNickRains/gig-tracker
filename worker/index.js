@@ -18,6 +18,7 @@ const { safeSiteFetch, edgeSiteFetch } = require('./safe-site-fetch');
 const { dayInZone, eventDays } = require('./calendar-days');
 const { createCalendarPublisher } = require('./calendar-publish');
 const { resolveShowVenue } = require('./calendar-venue');
+const { DEFAULT_GEMINI_MODEL, generateText } = require('./gemini');
 
 const SUPA = (process.env.SUPABASE_URL || "").trim();
 const SVC = (process.env.SUPABASE_SERVICE_KEY || "").trim();
@@ -27,7 +28,7 @@ const GMAIL_TOPIC = (process.env.GMAIL_TOPIC || "").trim();
 const PUSH_TOKEN = (process.env.PUSH_TOKEN || "").trim();
 const GEMINI_KEY = (process.env.GEMINI_API_KEY || "").trim();
 const PLACES_KEY = (process.env.PLACES_API_KEY || "").trim();
-const GEMINI_MODEL = (process.env.GEMINI_MODEL || "gemini-2.5-flash").trim();
+const GEMINI_MODEL = (process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL).trim();
 const INTERVAL = (Number(process.env.POLL_MINUTES) || 10) * 60000;
 const PORT = process.env.PORT || 8080;
 
@@ -90,30 +91,13 @@ async function logActivity(row) {
 }
 
 // ── Gemini (Slice C) ──
-async function geminiOnce(prompt, asJson) {
-  // maxOutputTokens generous + thinking budget 0: on 2.5 models internal
-  // "thinking" tokens count AGAINST maxOutputTokens and silently truncate the
-  // visible text (the cut-off-mid-sentence bug). We want fast, full output.
-  const body = { contents: [{ parts: [{ text: prompt }] }], generationConfig: { temperature: asJson ? 0.2 : 0.7, maxOutputTokens: 4096 } };
-  if (/2\.5/.test(GEMINI_MODEL)) body.generationConfig.thinkingConfig = { thinkingBudget: 0 };
-  if (asJson) body.generationConfig.responseMimeType = "application/json";
-  const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_KEY}`, {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
-  });
-  if (!r.ok) throw new Error(`gemini ${r.status}: ${(await r.text()).slice(0, 200)}`);
-  const j = await r.json();
-  return (((j.candidates || [])[0] || {}).content?.parts || []).map((p) => p.text || "").join("").trim();
-}
-// Free-tier RPM limits 429 readily — wait out the suggested delay once, then give up gracefully.
 async function gemini(prompt, asJson) {
-  try { return await geminiOnce(prompt, asJson); }
+  const options = { key: GEMINI_KEY, model: GEMINI_MODEL };
+  try { return await generateText(prompt, asJson, options); }
   catch (e) {
-    if (!/429/.test(e.message)) throw e;
-    const m = e.message.match(/retryDelay[^0-9]*(\d+)/);
-    const wait = Math.min((m ? Number(m[1]) : 12), 25) * 1000;
-    console.log("gemini 429 — retrying in", wait / 1000, "s");
-    await new Promise((res) => setTimeout(res, wait));
-    return await geminiOnce(prompt, asJson);
+    if (e.status !== 429 || e.retrySeconds > 25) throw e;
+    await new Promise(resolve => setTimeout(resolve, e.retrySeconds * 1000));
+    return generateText(prompt, asJson, options);
   }
 }
 
@@ -800,70 +784,112 @@ async function notify(artistId, title, body, url) {
 // 3) LIFECYCLE: booked entries whose date has passed flip to 'played'.
 async function syncCalendar(artistId, token) {
   try {
-    const now = new Date();
-    const max = new Date(now.getTime() + 60 * 86400000);
-    // Read every page before replacing the imported window. Manual choices
-    // live in availability and never get overwritten by this reconciliation.
-    const items = []; let pageToken, timeZone = 'UTC';
-    do {
-      const params = new URLSearchParams({ singleEvents:'true', timeMin:new Date(now.getTime()-86400000).toISOString(), timeMax:max.toISOString(), maxResults:'250', fields:'nextPageToken,timeZone,items(id,start,end,status,transparency,summary)' });
-      if (pageToken) params.set('pageToken',pageToken);
-      const r = await fetch(`https://www.googleapis.com/calendar/v3/calendars/primary/events?${params}`, { headers:{Authorization:'Bearer '+token}, signal:AbortSignal.timeout(30000) });
-      if (!r.ok) throw new Error('Calendar list failed: '+r.status);
-      const j = await r.json(); items.push(...(j.items || [])); timeZone = j.timeZone || timeZone; pageToken = j.nextPageToken;
-    } while (pageToken);
-    const from = dayInZone(now,timeZone), until = dayInZone(max,timeZone);
-    const rows = items.flatMap(ev => eventDays(ev,timeZone,from,until).map(day => ({event_id:ev.id,day})));
-    await sRpc('replace_calendar_busy',{p_artist:artistId,p_from:from,p_until:until,p_rows:rows});
+    await importCalendarBusy(artistId, token);
     // -- export holds/bookings + flip played --
     // Agent policy: the worker CREATES events on its own, but only EDITS or
     // DELETES one when the ARTIST changed the date in the app (gig_date_dirty).
     const entries = await sGet(`pipeline_entries?artist_id=eq.${artistId}&or=(and(status.in.(hold,booked,played),gig_date.not.is.null),google_event_id.not.is.null)&select=id,status,gig_date,google_event_id,gig_date_dirty,gig_pay,gig_costs,venue:venues!pipeline_entries_venue_id_fkey(name)`);
     for (const e of entries) {
-      const evUrl = (idp) => `https://www.googleapis.com/calendar/v3/calendars/primary/events${idp ? "/" + idp : ""}`;
-      // Date cleared by the artist -> remove the event.
-      if (!e.gig_date || ['passed','dead'].includes(e.status)) {
-        if (e.google_event_id && e.gig_date_dirty) {
-          const deleted = await fetch(evUrl(e.google_event_id), { method:'DELETE', headers:{Authorization:'Bearer '+token}, signal:AbortSignal.timeout(30000) });
-          if (!deleted.ok && ![404,410].includes(deleted.status)) throw new Error('Calendar delete failed: '+deleted.status);
-          await sPatch(`pipeline_entries?id=eq.${e.id}`, { google_event_id: null, gig_date_dirty: false });
-          console.log("calendar: event removed (date cleared)", e.id);
-        }
-        continue;
-      }
-      const start = new Date(e.gig_date);
-      if (e.status === "booked" && start.getTime() < Date.now() - 6 * 3600000) {
-        await sPatch(`pipeline_entries?id=eq.${e.id}`, { status: "played", last_activity_at: new Date().toISOString() });
-        await logActivity({ pipeline_entry_id: e.id, kind: "system", body: "Gig played — how did it go? (auto from calendar)", source: "email_sync" });
-        console.log("calendar: booked -> played", e.id);
-        continue;
-      }
-      if (e.status === "played") continue;
-      const ev = {
-        summary: (e.status === "hold" ? "HOLD: " : "Gig: ") + ((e.venue && e.venue.name) || "venue") + " (Gig Collective)",
-        start: { dateTime: start.toISOString() },
-        end: { dateTime: new Date(start.getTime() + 3 * 3600000).toISOString() },
-        status: e.status === "hold" ? "tentative" : "confirmed",
-        description: [e.gig_pay ? "Pay: " + e.gig_pay : null, e.gig_costs ? "Costs: " + e.gig_costs : null, "— Gig Collective"].filter(Boolean).join("\n"),
-      };
-      if (e.google_event_id) {
-        if (!e.gig_date_dirty) continue; // never touch an existing event unprompted
-        const er = await fetch(evUrl(e.google_event_id), { method: "PATCH", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: JSON.stringify(ev) });
-        if (er.ok) { const ju = await er.json(); await sPatch(`pipeline_entries?id=eq.${e.id}`, { gig_date_dirty: false }); console.log("calendar: event updated (artist edit)", e.id, "start", ju.start && (ju.start.dateTime || ju.start.date), ju.htmlLink); }
-        else console.error("calendar update failed", e.id, er.status, (await er.text()).slice(0, 120));
-        continue;
-      }
-      // A deterministic event ID also makes a retry after a database outage safe.
-      ev.id = e.id.replace(/-/g,'');
-      const er = await fetch(evUrl(), { method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: JSON.stringify(ev), signal:AbortSignal.timeout(30000) });
-      if (er.status === 409) { await sPatch(`pipeline_entries?id=eq.${e.id}`, {google_event_id:ev.id,gig_date_dirty:true}); continue; }
-      if (er.ok) {
-        const j = await er.json();
-        if (j.id) await sPatch(`pipeline_entries?id=eq.${e.id}`, { google_event_id: j.id, gig_date_dirty: false });
-        console.log("calendar:", e.status, "event created", e.id, "start", j.start && (j.start.dateTime || j.start.date), j.htmlLink);
-      } else console.error("calendar event failed", e.id, er.status, (await er.text()).slice(0, 120));
+      try { await exportCalendarEntry(e, token); }
+      catch (err) { console.error('Calendar export', e.id, err.message); }
     }
   } catch (err) { console.error("syncCalendar", artistId, err.message); }
+}
+
+async function exportCalendarEntry(e, token) {
+  const evUrl = id => 'https://www.googleapis.com/calendar/v3/calendars/primary/events' + (id ? '/' + encodeURIComponent(id) : '');
+  const auth = { Authorization: 'Bearer ' + token };
+  // Only acknowledge the version exported. A date edit made while Google
+  // responds must still be pending when the next synchronization starts.
+  const unchanged = 'pipeline_entries?id=eq.' + e.id +
+    '&status=eq.' + encodeURIComponent(e.status) +
+    '&gig_date=' + (e.gig_date ? 'eq.' + encodeURIComponent(e.gig_date) : 'is.null') +
+    '&google_event_id=' + (e.google_event_id ? 'eq.' + encodeURIComponent(e.google_event_id) : 'is.null') +
+    '&gig_date_dirty=eq.' + e.gig_date_dirty;
+  // Date cleared by the artist -> remove the event.
+  if (!e.gig_date || ['passed','dead'].includes(e.status)) {
+    if (e.google_event_id && e.gig_date_dirty) {
+      const deleted = await fetch(evUrl(e.google_event_id), { method:'DELETE', headers:{Authorization:'Bearer '+token}, signal:AbortSignal.timeout(30000) });
+      if (!deleted.ok && ![404,410].includes(deleted.status)) throw new Error('Calendar delete failed: '+deleted.status);
+      await sPatch(unchanged, { google_event_id: null, gig_date_dirty: false });
+      console.log("calendar: event removed (date cleared)", e.id);
+    }
+    return;
+  }
+  const start = new Date(e.gig_date);
+  if (e.status === "booked" && start.getTime() < Date.now() - 6 * 3600000) {
+    await sPatch(`pipeline_entries?id=eq.${e.id}`, { status: "played", last_activity_at: new Date().toISOString() });
+    await logActivity({ pipeline_entry_id: e.id, kind: "system", body: "Gig played — how did it go? (auto from calendar)", source: "email_sync" });
+    console.log("calendar: booked -> played", e.id);
+    return;
+  }
+  if (e.status === "played") return;
+  const ev = {
+    summary: (e.status === "hold" ? "HOLD: " : "Gig: ") + ((e.venue && e.venue.name) || "venue") + " (Gig Collective)",
+    start: { dateTime: start.toISOString() },
+    end: { dateTime: new Date(start.getTime() + 3 * 3600000).toISOString() },
+    status: e.status === "hold" ? "tentative" : "confirmed",
+    description: [e.gig_pay ? "Pay: " + e.gig_pay : null, e.gig_costs ? "Costs: " + e.gig_costs : null, "— Gig Collective"].filter(Boolean).join("\n"),
+  };
+  if (e.google_event_id) {
+    if (!e.gig_date_dirty) return; // never touch an existing event unprompted
+    const remote = await readCalendarEvent(evUrl(e.google_event_id), auth);
+    if (remote.status === 'cancelled') {
+      await sPatch(unchanged, { gig_date_dirty: false });
+      return;
+    }
+    const er = await fetch(evUrl(e.google_event_id), {
+      method: 'PATCH', headers: { ...auth, 'Content-Type': 'application/json', 'If-Match': remote.etag },
+      body: JSON.stringify(ev), signal: AbortSignal.timeout(30000),
+    });
+    if (er.ok) await sPatch(unchanged, { gig_date_dirty: false });
+    else if (er.status !== 412) throw new Error('Calendar update failed: ' + er.status);
+    return;
+  }
+  // A deterministic event ID also makes a retry after a database outage safe.
+  ev.id = e.id.replace(/-/g,'');
+  const er = await fetch(evUrl(), { method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: JSON.stringify(ev), signal:AbortSignal.timeout(30000) });
+  if (er.status === 409) {
+    // A deterministic ID survives both an app crash and a Google deletion.
+    // Link to the existing event without making a fresh edit on its behalf.
+    const remote = await readCalendarEvent(evUrl(ev.id), auth);
+    await sPatch(unchanged, { google_event_id: ev.id, gig_date_dirty: remote.status !== 'cancelled' && e.gig_date_dirty });
+    return;
+  }
+  if (er.ok) {
+    const j = await er.json();
+    if (j.id) await sPatch(unchanged, { google_event_id: j.id, gig_date_dirty: false });
+    console.log("calendar:", e.status, "event created", e.id, "start", j.start && (j.start.dateTime || j.start.date), j.htmlLink);
+  } else console.error("calendar event failed", e.id, er.status, (await er.text()).slice(0, 120));
+}
+
+async function readCalendarEvent(url, headers) {
+  const response = await fetch(url + '?fields=id,status,etag', { headers, signal: AbortSignal.timeout(30000) });
+  if (response.status === 410) return { status: 'cancelled' };
+  if (!response.ok) throw new Error('Calendar event lookup failed: ' + response.status);
+  const event = await response.json();
+  if (event.status !== 'cancelled' && (!['confirmed', 'tentative'].includes(event.status) || !event.etag)) {
+    throw new Error('Calendar event status or ETag unavailable');
+  }
+  return event;
+}
+
+async function importCalendarBusy(artistId, token) {
+  const now = new Date();
+  const max = new Date(now.getTime() + 60 * 86400000);
+  // Read every page before replacing the imported window. Manual choices
+  // live in availability and never get overwritten by this reconciliation.
+  const items = []; let pageToken, timeZone = 'UTC';
+  do {
+    const params = new URLSearchParams({ singleEvents:'true', timeMin:new Date(now.getTime()-86400000).toISOString(), timeMax:max.toISOString(), maxResults:'250', fields:'nextPageToken,timeZone,items(id,start,end,status,transparency,summary)' });
+    if (pageToken) params.set('pageToken',pageToken);
+    const r = await fetch(`https://www.googleapis.com/calendar/v3/calendars/primary/events?${params}`, { headers:{Authorization:'Bearer '+token}, signal:AbortSignal.timeout(30000) });
+    if (!r.ok) throw new Error('Calendar list failed: '+r.status);
+    const j = await r.json(); items.push(...(j.items || [])); timeZone = j.timeZone || timeZone; pageToken = j.nextPageToken;
+  } while (pageToken);
+  const from = dayInZone(now,timeZone), until = dayInZone(max,timeZone);
+  const rows = items.flatMap(ev => eventDays(ev,timeZone,from,until).map(day => ({event_id:ev.id,day})));
+  await sRpc('replace_calendar_busy',{p_artist:artistId,p_from:from,p_until:until,p_rows:rows});
 }
 
 const mailProcessor = createMailProcessor({
@@ -921,9 +947,10 @@ async function pollConnection(c, task) {
   let token;
   try { token = await refreshAccessToken(c.refresh_token); }
   catch (e) {
-    if (e.oauthCode === 'invalid_grant') await sPatch(`artists?id=eq.${c.artist_id}`, { gmail_connected:false });
+    if (task !== 'availability' && e.oauthCode === 'invalid_grant') await sPatch(`artists?id=eq.${c.artist_id}`, { gmail_connected:false });
     throw e;
   }
+  if (task === 'availability') return importCalendarBusy(c.artist_id, token);
   if (task === 'all' || task === 'calendar') {
     await sPatch(`artists?id=eq.${c.artist_id}`, { gmail_connected:true });
     await syncCalendar(c.artist_id, token);
@@ -949,9 +976,10 @@ async function tick() {
     // Each component gets a separate invocation's CPU and outbound request
     // budget. In particular, a large Gmail history cannot starve Calendar.
     const connections = await sGet('google_connections?select=artist_id');
-    const tasks = [platform.runOutbound()];
+    const inbox = process.env.INBOX_SYNC_ENABLED === 'true';
+    const tasks = inbox ? [platform.runOutbound()] : [];
+    const kinds = inbox ? ['calendar', 'inbox', 'tone', 'fallback'] : ['availability'];
     for (const { artist_id } of connections) {
-      const kinds = process.env.INBOX_SYNC_ENABLED === 'true' ? ['calendar', 'inbox', 'tone', 'fallback'] : ['calendar'];
       for (const kind of kinds) tasks.push(platform.pollConnection(artist_id, kind));
     }
     const settled = await Promise.allSettled(tasks);
@@ -1056,7 +1084,10 @@ async function handleAiDraft(req, res, bodyStr) {
     const angle = String(parsed.angle || "").trim().slice(0, 500);
     const enhance = parsed.mode === "enhance" && parsed.template_text;
     const templateKind = String(parsed.template_kind || "").slice(0, 20);
-    const templateText = String(parsed.template_text || "").slice(0, 2000);
+    const templateText = String(parsed.template_text || "");
+    if (enhance && templateText.length > 32000) {
+      res.writeHead(400, hdr); res.end(JSON.stringify({ error: "The draft is too long to revise. Select a shorter version and try again." })); return;
+    }
     if (!entryId) { res.writeHead(400, hdr); res.end(JSON.stringify({ error: "entry_id required" })); return; }
     const entries = await sGet(`pipeline_entries?id=eq.${entryId}&select=id,status,artist_id,gig_date,gig_pay,gig_costs,ticket_type,person_id,venue:venues!pipeline_entries_venue_id_fkey(name,city,state,venue_type,ticket_type,pay_range,clientele,notes,booking_form_url),org:orgs(name,city,state,org_type,books,notes),person:people(name,title,org),contact:contacts(name,title)`);
     if (!entries.length || entries[0].artist_id !== uid) { res.writeHead(404, hdr); res.end(JSON.stringify({ error: "Entry not found" })); return; }
@@ -1098,17 +1129,20 @@ async function handleAiDraft(req, res, bodyStr) {
     const spokeBefore = acts.some((x) => /^[📞🤝]/.test(x.body || ""));
     // Channel detection: contact without email whose thread is hand-logged
     // texts/calls => the draft must BE a text message, not an email.
-    const persons = e.person_id ? await sGet(`people?id=eq.${e.person_id}&select=email,phone`) : [];
+    const inferChannel = !dmChannel && parsed.channel !== 'email';
+    const persons = inferChannel && e.person_id ? await sGet(`people?id=eq.${e.person_id}&select=email,phone`) : [];
     const hasEmail = !!(persons[0] && persons[0].email);
     const textish = acts.filter((x) => /^[💬📞🤝📸]/.test(x.body || "")).length;
-    const isTextThread = !hasEmail || (textish > 0 && textish >= acts.filter((x) => x.kind !== "note").length / 2);
+    const isTextThread = inferChannel && (!hasEmail || (textish > 0 && textish >= acts.filter((x) => x.kind !== "note").length / 2));
     // rooms in play (multi-room opportunity)
     const dvs = await sGet(`deal_venues?entry_id=eq.${entryId}&select=venue:venues(name)`);
     const roomsInPlay = dvs.map((x) => x.venue && x.venue.name).filter(Boolean);
     if (enhance) {
       // ENHANCE: keep the template's purpose and shape; make it specific with
       // the full context (conversation, notes, venue, stage, person, rates).
-      var enhanceObjective = "OBJECTIVE: ENHANCE the artist's chosen \"" + templateKind + "\" template (provided below). Keep its purpose and rough structure, but personalize it deeply with the context: this venue, this contact, the conversation so far, the deal stage, the artist's profile and rates. Cut anything generic. Do not change what KIND of message it is.\nTEMPLATE TO ENHANCE:\n\"\"\"" + templateText + "\"\"\"";
+      var enhanceObjective = "OBJECTIVE: Revise the artist's existing draft. Preserve the facts, intent, and distinctive details in their wording. Apply their requested edits using the booking context." +
+        (templateKind ? " Keep the purpose of their " + templateKind + " template." : "") +
+        "\nDRAFT TO REVISE:\n\"\"\"" + templateText + "\"\"\"";
     }
     const gigWhen = e.gig_date ? new Date(e.gig_date).toLocaleString("en-US", { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : null;
     const firstTouch = !hasOutbound && !lastInbound;
@@ -1159,9 +1193,10 @@ async function handleAiDraft(req, res, bodyStr) {
     res.end(JSON.stringify({ draft }));
   } catch (err) {
     console.error("ai/draft", err.message);
-    const limited = /429/.test(err.message);
-    res.writeHead(limited ? 429 : 500, hdr);
-    res.end(JSON.stringify({ error: limited ? "AI is catching its breath (rate limit) — try again in a minute" : "Draft failed: " + err.message.slice(0, 120) }));
+    const limited = err.status === 429;
+    if (limited) hdr['Retry-After'] = String(err.retrySeconds);
+    res.writeHead(limited ? 429 : 502, hdr);
+    res.end(JSON.stringify({ error: limited ? "AI has reached its request limit. Please try again later." : "AI could not finish the draft. Please try again." }));
   }
 }
 
@@ -1496,7 +1531,8 @@ if (require.main === module) {
 module.exports = {
   workerServer, tick, configured, runOutbound, processPush,
   async pollArtistTask(artist, task) {
-    const [conn] = await sGet('google_connections?artist_id=eq.' + encodeURIComponent(artist) + '&select=' + connectionFields);
+    const fields = task === 'availability' ? 'artist_id,refresh_token' : connectionFields;
+    const [conn] = await sGet('google_connections?artist_id=eq.' + encodeURIComponent(artist) + '&select=' + fields);
     if (conn) await pollConnection(conn, task);
   },
   setPlatform(hooks) { platform = hooks; },

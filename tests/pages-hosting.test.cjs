@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
+const { createHash } = require('node:crypto');
 const { buildPages } = require('../scripts/pages/build.cjs');
 const { publicConfigScript } = require('../scripts/pages/public-config.cjs');
 
@@ -18,7 +19,12 @@ test('Pages emits only public settings and keeps app, legal pages and service wo
   vm.runInNewContext(read('config.js'), { window });
   assert.deepEqual({ ...window.GIG_CONFIG }, { ...env, WORKER_URL: 'https://worker.example.com' });
   for (const [built, source] of [['index.html', 'landing.html'], ['app.html', 'index.html'], ['terms.html', 'terms.html'], ['privacy.html', 'privacy.html'], ['sw.js', 'sw.js'], ['manifest.json', 'manifest.json']]) {
-    assert.equal(read(built), fs.readFileSync(path.join(__dirname, '../app', source), 'utf8'));
+    const sourceText = fs.readFileSync(path.join(__dirname, '../app', source), 'utf8');
+    if (built === 'app.html') {
+      const version = createHash('sha256').update(read('draft-store.js')).digest('hex').slice(0, 12);
+      assert.ok(read(built).includes('src="/draft-store.js?v=' + version + '"'));
+      assert.equal(read(built).replace('/draft-store.js?v=' + version, '/draft-store.js'), sourceText);
+    } else assert.equal(read(built), sourceText);
   }
   assert.match(read('_headers'), /\/config\.js\n  Cache-Control: no-store/);
   assert.match(read('_headers'), /\/sw\.js\n  Cache-Control: no-cache\n  Service-Worker-Allowed: \//);

@@ -12,7 +12,7 @@ export default defineConfig(({ mode }) => ({
     observability: { enabled: true, redactQueryString: true },
     triggers: mode === 'cutover' ? [] : [
       triggers.scheduled({ schedule: '*/10 * * * *' }),
-      ...(mode === 'inbox-enabled' ? [triggers.scheduled({ schedule: '5-59/10 * * * *' })] : []),
+      triggers.scheduled({ schedule: '5-59/10 * * * *' }),
     ],
     exports: {
       BrowserPublisher: exports.durableObject({ storage: 'sqlite' }),
@@ -20,6 +20,7 @@ export default defineConfig(({ mode }) => ({
     },
     env: {
       BROWSER: bindings.browser(),
+      SCHEDULES_PAUSED: bindings.text(mode === 'cutover' ? 'true' : 'false'),
       INBOX_SYNC_ENABLED: bindings.text(mode === 'inbox-enabled' ? 'true' : 'false'),
       SHOW_SYNC_URL: bindings.text('https://gig-collective-api.thenickrains.workers.dev'),
       SUPABASE_URL: bindings.secret(),

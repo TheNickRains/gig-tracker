@@ -1205,7 +1205,7 @@
         <div class="publishing-body">
           <div class="publishing-tools">
             <div><span class="badge badge-waiting" id="publishing-mode">Calendar preview</span><p id="publishing-next"></p></div>
-            <a class="publishing-link" href="https://artists.bandsintown.com/" target="_blank" rel="noopener">Open Bandsintown for Artists <i class="ti ti-external-link" aria-hidden="true"></i></a>
+            <a class="publishing-link" id="publishing-artist-dashboard" href="https://artists.bandsintown.com/" target="_blank" rel="noopener">View artist dashboard <i class="ti ti-external-link" aria-hidden="true"></i></a>
           </div>
           <div id="publishing-browser" hidden>
             <button type="button" class="publishing-button" id="publishing-browser-start" onclick="connectPublishingBrowser('start')">Connect Bandsintown</button>
@@ -2875,7 +2875,7 @@ function openDetail(id) {
             + '</select>'
           : '')
         + (p.email ? '<div style="font-size:12px;margin-bottom:8px">To: '+esc(p.email)+'</div><input class="pipe-search" id="tpl-subj-' + id + '" placeholder="Subject" autocomplete="off" value="' + esc(subjVal) + '" oninput="updateDraft(\'' + p.uuid + '\',\'subject\',this.value)" style="margin:0 0 8px" title="Email subject line">' : '')
-        + '<input class="pipe-search" id="tpl-angle-' + id + '" placeholder="🎯 Angle (optional) — what do you want this message to do?" autocomplete="off" value="' + esc(draftAngle[p.uuid] || '') + '" oninput="updateDraft(\'' + p.uuid + '\',\'angle\',this.value)" style="margin:0 0 8px;font-size:12.5px" title="Direction for the AI — the ask, the referral, the specific play for this message. Weighted above everything else: your voice, the conversation, the venue.">'
+        + '<input class="pipe-search" id="tpl-angle-' + id + '" placeholder="Direction (optional) — what should this draft say or change?" autocomplete="off" value="' + esc(draftAngle[p.uuid] || '') + '" oninput="updateDraft(\'' + p.uuid + '\',\'angle\',this.value)" style="margin:0 0 8px;font-size:12.5px" title="Direction for the AI — the ask, the referral, the specific play for this message. Weighted above everything else: your voice, the conversation, the venue.">'
         + '<textarea class="tpl-body" id="tpl-body-' + id + '" data-recipient="'+esc(p.email||'')+'" spellcheck="false" placeholder="' + esc(ph) + '" oninput="updateDraft(\'' + p.uuid + '\',\'body\',this.value)">' + esc(draftVal) + '</textarea>'
         + (draftAI[p.uuid] ? '<div style="font-size:11px;color:var(--text-tertiary);margin-top:4px"><i class="ti ti-school" style="margin-right:4px"></i>Edit freely — the AI compares what it wrote with what you send, and learns your voice from the difference.</div>' : '')
         + '<div class="tpl-actions">'
@@ -2886,7 +2886,7 @@ function openDetail(id) {
         + (openedForms[p.uuid] ? '<button class="btn-secondary btn-sm" onclick="confirmBookingForm(' + id + ')">I submitted the form</button>' : '')
         + '<button class="btn-secondary btn-sm" onclick="openLinkBar(\'tpl-body-' + id + '\')" title="Turn the selected words into a clickable link"><i class="ti ti-link"></i> Link</button>'
         + '<button class="btn-secondary btn-sm" onclick="copyTpl(' + id + ')"><i class="ti ti-copy"></i> Copy</button>'
-        + '<button class="btn-secondary btn-sm" onclick="aiDraft(' + id + ')"><i class="ti ti-sparkles"></i> ' + (activeTpl[id] ? 'Enhance with AI' : 'Draft with AI') + '</button>'
+        + '<button class="btn-secondary btn-sm" onclick="aiDraft(' + id + ',\'email\')"><i class="ti ti-sparkles"></i> <span id="draft-action-' + id + '">' + draftActionLabel(draftVal) + '</span>' + '</button>'
         + '</div>'
         + '<div id="lb-tpl-body-' + id + '" style="display:none;gap:8px;margin-top:8px"><input class="pipe-search" id="lb-url-tpl-body-' + id + '" placeholder="https://… (select words first — they become the link)" autocomplete="off" style="margin:0;flex:1" onkeydown="linkBarKey(event,\'tpl-body-' + id + '\')"><button class="btn-primary btn-sm" onclick="insertLink(\'tpl-body-' + id + '\')">Insert</button></div>'
         + (p.email
@@ -2978,8 +2978,13 @@ function syncDraftObjects(){
   draftText={};draftSubject={};draftAngle={};draftAI={};
   Object.keys(drafts.all()).forEach(function(uuid){var r=drafts.get(uuid);draftText[uuid]=r.body;draftSubject[uuid]=r.subject;draftAngle[uuid]=r.angle;draftAI[uuid]=r.ai_draft;});
 }
+function draftActionLabel(text){ return (text || '').trim() ? 'Revise with AI' : 'Draft with AI'; }
 function updateDraft(uuid,field,value){
   var patch={};patch[field]=value;drafts.update(uuid,patch);syncDraftObjects();
+  if (field === 'body') {
+    var label = document.getElementById('draft-action-' + dealHandles[uuid]);
+    if (label) label.textContent = draftActionLabel(value);
+  }
   clearTimeout(draftTimers[uuid]);draftTimers[uuid]=setTimeout(function(){drafts.flush(uuid).catch(function(e){showToast('Draft kept on this device: '+e.message,true);loadDrafts();});},700);
 }
 async function loadDrafts(){
@@ -3053,34 +3058,62 @@ function draftSubjectFor(p){ // your subject if you wrote one; blank falls back 
 
 // ── Slice C: AI drafting (Gemini lives in the worker; the key never reaches the browser) ──
 var WORKER_URL = (globalThis.GIG_CONFIG && globalThis.GIG_CONFIG.WORKER_URL) || 'https://gig-collective-api.thenickrains.workers.dev';
-function aiDraft(id, channel) {
-  var p = dealFor(id), revision=drafts.get(p.uuid).revision, request=(aiRequests[p.uuid]||0)+1; aiRequests[p.uuid]=request;
-  showToast('Drafting with AI…');
-  sb.auth.getSession().then(function(s){
-    var tok = s.data && s.data.session && s.data.session.access_token;
-    if (!tok) { showToast('Not signed in', true); return; }
-    fetch(WORKER_URL + '/ai/draft', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + tok },
-      body: JSON.stringify({
-        entry_id: p.uuid,
-        mode: activeTpl[id] ? 'enhance' : 'draft',
-        template_kind: activeTpl[id] || null,
-        template_text: activeTpl[id] ? ((document.getElementById('tpl-body-' + id) || {value:''}).value || '') : null,
-        channel: channel || null,
-        angle: (draftAngle[p.uuid] || '').trim().slice(0, 500) || null
-      })
-    }).then(function(r){ return r.json().then(function(j){ return { ok: r.ok, j: j }; }); })
-      .then(function(x){
-        if (!x.ok) { showToast(x.j.error || 'AI draft failed', true); return; }
-        if(aiRequests[p.uuid]!==request)return;
-        if(drafts.get(p.uuid).revision!==revision){pendingAI[p.uuid]=x.j.draft||'';showToast('Your edits are safe. The AI suggestion is ready to review.');rerenderOpenDetail();return;}
-        updateDraft(p.uuid,'ai_draft',x.j.draft||'');updateDraft(p.uuid,'body',x.j.draft||'');
-        var ta = document.getElementById('tpl-body-' + id);
-        if (ta) { ta.value = draftText[p.uuid]; showToast(channel === 'dm' ? 'DM draft ready — tap DM it to copy & open Instagram' : 'Draft ready — make it yours before sending'); }
-      })
-      .catch(function(e){ showToast('AI draft failed: ' + e.message, true); });
-  });
+async function aiDraft(id, channel) {
+  var p = dealFor(id);
+  if (!p || p.sched) return;
+  var uuid = p.uuid, store = drafts, editorId = 'tpl-body-' + id;
+  var editor = document.getElementById(editorId);
+  var text = editor ? editor.value : (draftText[uuid] || '');
+  var revising = !!text.trim();
+  var request = (aiRequests[uuid] || 0) + 1;
+  aiRequests[uuid] = request;
+  if (text !== store.get(uuid).body) updateDraft(uuid, 'body', text);
+  var record = store.get(uuid), revision = record.revision, draftId = record.request_id;
+  if (revising && text.length > 32000) { showToast('Shorten the draft to 32,000 characters or fewer and try again.', true); return; }
+  var payload = {
+    entry_id: uuid, channel: channel === 'dm' ? 'dm' : 'email', mode: revising ? 'enhance' : 'draft',
+    template_kind: revising ? (activeTpl[id] || null) : null, template_text: revising ? text : null,
+    angle: (draftAngle[uuid] || '').trim().slice(0, 500) || null
+  };
+  function currentRequest(){
+    var deal = pipeline.find(function(entry){ return entry.uuid === uuid; });
+    return drafts === store && aiRequests[uuid] === request && deal && !deal.sched && store.get(uuid).request_id === draftId;
+  }
+  var retry = 'Select ' + draftActionLabel(text) + ' to try again.';
+  showToast(revising ? 'Revising your draft…' : 'Drafting with AI…');
+  try {
+    var session = (await sb.auth.getSession()).data?.session;
+    if (!currentRequest()) return;
+    if (!session?.access_token) { showToast('Sign in to Gig Collective, then try drafting again.', true); return; }
+    var response = await fetch(WORKER_URL + '/ai/draft', {
+      method:'POST', headers:{ 'Content-Type':'application/json', Authorization:'Bearer ' + session.access_token },
+      body:JSON.stringify(payload)
+    });
+    if (!currentRequest()) return;
+    if (!response.ok) {
+      if (response.status === 401 || response.status === 403) showToast('Sign in to Gig Collective, then try drafting again.', true);
+      else showToast('AI drafting is temporarily unavailable. ' + retry, true);
+      return;
+    }
+    var result = await response.json();
+    if (!currentRequest()) return;
+    if (typeof result?.draft !== 'string' || !result.draft.trim()) { showToast('The AI returned an empty draft. ' + retry, true); return; }
+    var currentEditor = document.getElementById(editorId);
+    if (store.get(uuid).revision !== revision || (currentEditor && currentEditor.value !== text)) {
+      if (currentEditor && currentEditor.value !== text && store.get(uuid).revision === revision) updateDraft(uuid, 'body', currentEditor.value);
+      pendingAI[uuid] = result.draft;
+      showToast('Your edits are safe. The AI suggestion is ready to review.');
+      rerenderOpenDetail();
+      return;
+    }
+    delete pendingAI[uuid];
+    updateDraft(uuid, 'ai_draft', result.draft);
+    updateDraft(uuid, 'body', result.draft);
+    if (currentEditor) currentEditor.value = result.draft;
+    showToast(channel === 'dm' ? 'DM draft ready. Select DM it to copy it and open Instagram.' : 'Draft ready to review.');
+  } catch {
+    if (currentRequest()) showToast('Couldn’t retrieve the AI draft. ' + retry, true);
+  }
 }
 function emailTpl(id) {
   var p = dealFor(id);
@@ -4328,11 +4361,12 @@ async function loadPublishingInbox(){
   document.getElementById('publishing-more').hidden = rows.length <= publishingLimit;
   var browserTools = document.getElementById('publishing-browser');
   browserTools.hidden = !result?.browserLogin;
+  document.getElementById('publishing-artist-dashboard').hidden = Boolean(result?.browserLogin && (!result.runnerConnected || result.signingIn));
   if (result) {
     document.getElementById('publishing-mode').textContent =
       result.mode === 'preview' ? 'Preview only' : result.mode === 'pilot' ? 'One-show trial' : 'Automatic publishing';
     document.getElementById('publishing-next').textContent = result.browserLogin
-      ? (result.runnerConnected ? 'Bandsintown is connected.' : 'Connect the Nick Rains artist account to publish shows.')
+      ? (result.signingIn ? 'Open the private sign-in, then select Finish sign-in here.' : result.runnerConnected ? 'Bandsintown is connected.' : 'Select Connect Bandsintown to sign in to Nick Rains in the private publishing browser.')
       : result.mode === 'preview'
       ? 'Use Copy trial ID on one show, then sign in to the hosted Bandsintown browser.'
       : result.runnerConnected ? 'Bandsintown browser connected.' : 'Check that the hosted browser is running and signed in to Bandsintown.';

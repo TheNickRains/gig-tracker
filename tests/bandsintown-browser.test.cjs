@@ -420,7 +420,8 @@ test('a missing show opens its exact single-page form despite an obstructed Add 
       const request = JSON.parse(req.body);
       const data = JSON.parse(request.contents[0].parts[0].text);
       assert.equal(data.url, artist + '/events/new');
-      assert.equal(request.generationConfig.thinkingConfig.thinkingBudget, 0);
+      assert.match(_target, /\/gemini-3\.5-flash-lite:generateContent$/);
+      assert.equal(request.generationConfig.thinkingConfig, undefined);
       assert.equal(openings, 1);
       assert.equal(data.snapshot, '- textbox "Venue"\n- button "Continue"');
       return Response.json({ candidates: [{ finishReason: 'STOP', content: { parts: [{ text: '{"action":"click"}' }] } }] });

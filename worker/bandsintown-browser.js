@@ -1,5 +1,6 @@
 const { prepareEventForm, submitLocationDialog, venueMatchesListing, venueIsMapped, venueStreet } = require('./bandsintown-event-form');
 const { futureRemoval, lookupPublishedEvent, eventDescription, eventTitleMatches, calendarVenueName, UNCERTAIN_SAVE_ISSUE } = require('./bandsintown-published');
+const { DEFAULT_GEMINI_MODEL, thinkingConfig } = require('./gemini');
 const DASHBOARD_HOSTS = new Set(['artists.bandsintown.com', 'www.artists.bandsintown.com', 'manager.bandsintown.com']);
 const ARTIST_PATH = '/artists/3251702';
 const UPCOMING_PATH = ARTIST_PATH + '/events/upcoming';
@@ -429,7 +430,7 @@ function createHostedOperator(env = process.env, dependencies = {}) {
   if (!dashboardUrl(entry)) throw new Error('Use a Bandsintown for Artists dashboard URL.');
   const key = env.GEMINI_API_KEY;
   if (!key) throw new Error('Set GEMINI_API_KEY on the hosted browser runner.');
-  const model = env.SHOW_SYNC_BROWSER_MODEL || env.GEMINI_MODEL || 'gemini-2.5-flash';
+  const model = env.SHOW_SYNC_BROWSER_MODEL || env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
   if (!/^gemini-[\w.-]+$/.test(model)) throw new Error('Set a valid hosted browser model.');
   const connect = dependencies.connect;
   if (typeof connect !== 'function') throw new Error('Configure the hosted browser connection.');
@@ -438,8 +439,7 @@ function createHostedOperator(env = process.env, dependencies = {}) {
   const inspect = dependencies.inspectSubmission || inspectSubmission;
   const wait = dependencies.wait || (ms => new Promise(resolve => setTimeout(resolve, ms)));
   let browser;
-  const generationConfig = { responseMimeType: 'application/json', responseSchema: actionSchema, temperature: 0 };
-  if (/^gemini-2\.5-flash(?:-lite)?$/.test(model)) generationConfig.thinkingConfig = { thinkingBudget: 0 };
+  const generationConfig = { responseMimeType: 'application/json', responseSchema: actionSchema, temperature: 0, ...thinkingConfig(model) };
 
   async function nextStep(data, signal) {
     const res = await request('https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent', {
