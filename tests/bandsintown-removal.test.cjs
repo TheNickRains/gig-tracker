@@ -81,6 +81,7 @@ test('an unfamiliar dialog title blocks the final confirmation', async () => {
 test('an already open dialog for another event stays untouched', async () => {
   const fixture = removalFixture('modern', {dialogId:'23456',alreadyOpen:true});
   assert.match((await fixture.run()).issue, /\[other-dialog\]/);
+  assert.deepEqual(fixture.openerClicks, []);
   assert.equal(fixture.count.opens, 0);
   assert.equal(fixture.count.submits, 0);
 });
@@ -121,12 +122,104 @@ test('a guard explains the mismatch and logs only structural counts', async t =>
   assert.deepEqual(Object.keys(diagnostic).sort(), ['code','controls']);
   assert.equal(diagnostic.code, 'dialog-description-text');
   assert.deepEqual(diagnostic.controls, {
-    editor:1, footer:1, deleteButton:1, formDelete:1, dialogs:1, classicTitle:2, titledPane:1, classicReason:1,
+    editor:1, footer:1, deleteButton:1, formDelete:1, dialogs:1, markedModal:1, nativeModal:0, classicTitle:2, titledPane:1, classicReason:1,
     classicReasonOption:1, classicMenu:'hidden', modernDescription:0, expandedPicker:0, listbox:0, confirm:1,
   });
   for (const privateValue of [fixture.privateText, 'A private unauthorized replacement', original]) {
     assert.equal((message + result.issue).includes(privateValue), false);
   }
+});
+
+test('a nonmodal panel leaves an actionable editor available for the verified removal', async () => {
+  const fixture = removalFixture('legacy', {panel:'nonmodal'});
+  assert.equal((await fixture.run()).status, 'verified');
+  assert.deepEqual(fixture.openerClicks, ['trial','click']);
+  assert.equal(fixture.count.opens, 1);
+  assert.equal(fixture.count.submits, 1);
+});
+
+test('a nonmodal panel that intercepts the trial leaves the editor untouched', async () => {
+  const fixture = removalFixture('legacy', {panel:'nonmodal',intercept:true});
+  assert.match((await fixture.run()).issue, /\[delete-opener-obstructed\]/);
+  assert.deepEqual(fixture.openerClicks, ['trial']);
+  assert.equal(fixture.count.opens, 0);
+  assert.equal(fixture.count.submits, 0);
+});
+
+test('an unrelated modal stays open even when its bounds leave the editor button uncovered', async () => {
+  const fixture = removalFixture('legacy', {panel:'modal'});
+  assert.match((await fixture.run()).issue, /\[other-dialog\]/);
+  assert.deepEqual(fixture.openerClicks, []);
+  assert.equal(fixture.count.opens, 0);
+  assert.equal(fixture.count.submits, 0);
+});
+
+test('a native modal with an implicit role blocks the editor without a trial', async () => {
+  const fixture = removalFixture('modern', {panel:'native'});
+  assert.match((await fixture.run()).issue, /\[other-dialog\]/);
+  assert.deepEqual(fixture.openerClicks, []);
+  assert.equal(fixture.count.submits, 0);
+});
+
+test('a clipped modal marker can coexist with a reachable editor', async () => {
+  const fixture = removalFixture('legacy', {panel:'clipped'});
+  assert.equal((await fixture.run()).status, 'verified');
+  assert.deepEqual(fixture.openerClicks, ['trial','click']);
+  assert.equal(fixture.count.submits, 1);
+});
+
+test('a true modal appearing during the trial stops the actual click', async () => {
+  const fixture = removalFixture('legacy', {panel:'nonmodal',openModalAfterTrial:true});
+  assert.match((await fixture.run()).issue, /\[other-dialog\]/);
+  assert.deepEqual(fixture.openerClicks, ['trial']);
+  assert.equal(fixture.count.submits, 0);
+});
+
+test('a revision changing during the actionability trial cannot open the removal dialog', async () => {
+  const fixture = removalFixture('legacy', {panel:'nonmodal',changeDuringTrial:true});
+  await assert.rejects(fixture.run(), /no longer current/);
+  assert.deepEqual(fixture.openerClicks, ['trial']);
+  assert.equal(fixture.count.opens, 0);
+  assert.equal(fixture.count.submits, 0);
+});
+
+test('an overlay appearing after a passed trial prevents the unforced click', async () => {
+  const fixture = removalFixture('legacy', {panel:'nonmodal',interceptAfterTrial:true});
+  assert.match((await fixture.run()).issue, /\[delete-opener-obstructed\]/);
+  assert.deepEqual(fixture.openerClicks, ['trial','click']);
+  assert.equal(fixture.count.opens, 0);
+  assert.equal(fixture.count.submits, 0);
+});
+
+test('a single editor modal may own the verified footer button', async () => {
+  const fixture = removalFixture('legacy', {panel:'editor'});
+  assert.equal((await fixture.run()).status, 'verified');
+  assert.deepEqual(fixture.openerClicks, ['trial','click']);
+  assert.equal(fixture.count.opens, 1);
+  assert.equal(fixture.count.submits, 1);
+});
+
+test('a modal with ambiguous editor controls cannot qualify as the event editor', async () => {
+  const fixture = removalFixture('legacy', {panel:'editor',duplicateFooter:true});
+  assert.match((await fixture.run()).issue, /\[other-dialog\]/);
+  assert.deepEqual(fixture.openerClicks, []);
+  assert.equal(fixture.count.submits, 0);
+});
+
+test('an editor modal containing another event’s removal confirmation stays untouched', async () => {
+  const fixture = removalFixture('modern', {panel:'editor', nestedWrongEvent:true});
+  assert.match((await fixture.run()).issue, /\[other-dialog\]/);
+  assert.deepEqual(fixture.openerClicks, []);
+  assert.equal(fixture.count.opens, 0);
+  assert.equal(fixture.count.submits, 0);
+});
+
+test('a nested confirmation that appears during the editor trial prevents a real click', async () => {
+  const fixture = removalFixture('legacy', {panel:'editor', nestWrongEventAfterTrial:true});
+  assert.match((await fixture.run()).issue, /\[other-dialog\]/);
+  assert.deepEqual(fixture.openerClicks, ['trial']);
+  assert.equal(fixture.count.opens, 0);
+  assert.equal(fixture.count.submits, 0);
 });
 
 // Mirrors the controls exposed by the two artist editor layouts. The classic picker keeps
@@ -135,6 +228,12 @@ function removalFixture(layout, options = {}) {
   const { runInNewContext } = require('node:vm');
   const modern=layout==='modern';
   const count={opens:0,reasonSelections:0,submits:0,notifications:0,eventReads:0};
+  const openerClicks = [];
+  let intercept = Boolean(options.intercept);
+  const panelOpen = () => Boolean(options.panel);
+  let activePanel = options.panel;
+  let nestedWrongEvent = Boolean(options.nestedWrongEvent);
+  const modalOpen = () => open || ['modal','native','clipped','editor'].includes(activePanel);
   const privateText = 'Private Artist Name / private@example.invalid / private input';
   const dialogTitle=options.title || title;
   const dialogId=options.dialogId || id;
@@ -143,7 +242,7 @@ function removalFixture(layout, options = {}) {
     empty:()=>false, page:()=>true, opener:()=>!open && url===original,
     modern:()=>open && modern, legacy:()=>open && !modern, legacyTitle:()=>open && !modern,
     bothLegacyTitles:()=>open && !modern?2:0,
-    dialogTitle:()=>open, existingDialog:()=>open, description:()=>open, confirm:()=>open, picker:()=>open, legacyMenu:()=>open && !modern,
+    dialogTitle:()=>open, existingDialog:()=>open || panelOpen(), modalDialog:modalOpen, description:()=>open, confirm:()=>open, picker:()=>open, legacyMenu:()=>open && !modern,
     legacyOption:()=>open && !modern, innerButton:()=>open && !modern && expanded,
     list:()=>open && modern && expanded, option:()=>open && modern && expanded,
     notify:()=>open && Boolean(options.ariaNotify),
@@ -158,7 +257,10 @@ function removalFixture(layout, options = {}) {
       locator(selector) {
         if (key==='page') {
           if (selector.includes('[role="dialog"]') && selector.includes('aria-describedby="event-'+dialogId+'-delete-description"')) return locator('modern');
-          if (selector==='[role="dialog"]:visible, [aria-modal="true"]:visible, .bit-popup-title:visible') return locator('existingDialog');
+          if (selector.includes('.bit-popup-title:visible') && selector.includes('[role="dialog"]:visible')) {
+            return activePanel==='native' && !selector.includes('dialog:modal') ? locator('empty') : locator('existingDialog');
+          }
+          if (selector==='dialog:modal, [aria-modal="true"], [role="dialog"][aria-describedby^="event-"][aria-describedby$="-delete-description"], [role="dialog"]:has(.bit-popup-title)') return locator('modalDialog');
           if (selector==='.bit-popup-title:visible') return locator('bothLegacyTitles');
           if (selector==='[role="dialog"][aria-modal="true"] .popup-content .bit-popup-title:has(+ .bit-popup-description):visible') return locator('legacyTitle');
           if (selector==='.event-buttons button.delete-btn:visible') return locator('opener');
@@ -193,13 +295,64 @@ function removalFixture(layout, options = {}) {
       getAttribute:async attr=>attr==='aria-expanded' && key==='picker'?String(expanded):
         attr==='aria-selected' && key==='legacyOption'?String(selected):null,
       inputValue:async()=>selected?canceled:'',
+      evaluateAll:async fn=>{
+        assert.equal(key, 'modalDialog');
+        const rect = {top:10,left:10,bottom:60,right:100,width:90,height:50};
+        const parent = activePanel==='clipped' ? {getBoundingClientRect:()=>({...rect,bottom:rect.top}),parentElement:null} : null;
+        const box = {
+          matches:()=>false, checkVisibility:()=>true, getClientRects:()=>[rect],
+          getBoundingClientRect:()=>rect, closest:()=>null, parentElement:parent,
+          querySelectorAll:()=>[], contains:()=>false, getAttribute:()=>null,
+        };
+        const editor = {...box, matches:selector=>selector==='dialog:modal' && activePanel==='native'};
+        const otherEvent = {
+          ...box, parentElement:editor,
+          getAttribute:name=>name==='aria-describedby'?'event-23456-delete-description':null,
+        };
+        const opener = {...box, textContent:'Delete',innerText:'Delete',type:'button'};
+        const footer = {...box, querySelectorAll:selector=>selector==='button.delete-btn'?[opener]:[]};
+        const form = {...box, querySelectorAll:selector=>{
+          if (selector==='.event-buttons') return options.duplicateFooter?[footer,{...footer}]:[footer];
+          if (selector==='input[name="start_time"]') return [box];
+          return [];
+        }};
+        if (activePanel==='editor') {
+          editor.contains=node=>node===form || node===footer || node===opener;
+          editor.querySelectorAll=selector=>selector.includes('delete-description') && nestedWrongEvent ? [otherEvent] : [];
+          opener.closest=selector=>selector==='form.event-form'?form:editor;
+          form.parentElement=editor;
+          footer.parentElement=form;
+          opener.parentElement=footer;
+        }
+        const nodes = modalOpen() ? [editor] : [];
+        if (nestedWrongEvent) nodes.push(otherEvent);
+        const document = {querySelectorAll:selector=>selector==='form.event-form'?[form]:[]};
+        return runInNewContext('('+fn.toString()+')(nodes)', {
+          nodes, document, innerWidth:1000, innerHeight:800,
+          window:{innerWidth:1000, innerHeight:800},
+          getComputedStyle:element=>({display:'block',visibility:'visible',opacity:'1',overflowX:'visible', overflowY:element===parent?'hidden':'visible'}),
+        });
+      },
       evaluate:async fn=>runInNewContext('('+fn.toString()+')(element)',{
         element:{},getComputedStyle:()=>({overflowY:expanded && !options.clipped?'auto':'hidden'})
       }),
-      async click() {
+      async click(clickOptions = {}) {
         assert.ok(visible[key]?.(),'control is visible: '+key);
         switch(key){
-          case 'opener': count.opens++; open=true; break;
+          case 'opener': {
+            const trial = clickOptions.trial === true;
+            openerClicks.push(clickOptions.force ? 'forced' : trial ? 'trial' : 'click');
+            if ((intercept || activePanel==='native') && !clickOptions.force) throw Error('Another element intercepts pointer events');
+            if (trial) {
+              if (options.changeDuringTrial) valid = false;
+              if (options.interceptAfterTrial) intercept = true;
+              if (options.openModalAfterTrial) activePanel = 'modal';
+              if (options.nestWrongEventAfterTrial) nestedWrongEvent = true;
+              return;
+            }
+            count.opens++; open = true;
+            break;
+          }
           case 'picker': expanded=true; break;
           case 'option':
           case 'innerButton': count.reasonSelections++; expanded=false; selected=options.commitReason!==false;
@@ -227,7 +380,8 @@ function removalFixture(layout, options = {}) {
     },
     evaluate:async fn=>{
       const counts = {
-        'form.event-form':1, '.event-buttons':1, 'button.delete-btn':1, '[role="dialog"]':open?1:0,
+        'form.event-form':1, '.event-buttons':1, 'button.delete-btn':1, '[role="dialog"]':Number(open)+Number(panelOpen())+Number(nestedWrongEvent),
+        '[aria-modal="true"]':Number(open)+Number(['editor','modal','clipped'].includes(activePanel))+Number(nestedWrongEvent), 'dialog:modal':Number(activePanel==='native'),
         '.bit-popup-title':open && !modern?2:0, '.delete-reason-options':open && !modern?1:0,
         '.popup-content .bit-popup-title:has(+ .bit-popup-description)':open && !modern?1:0,
         '.delete-reason-options input[name="reason"]':open && !modern?1:0,
@@ -251,5 +405,5 @@ function removalFixture(layout, options = {}) {
       });
     },
   });
-  return {count,page,privateText,run:()=>removeCancelledEvent(page,id,async()=>valid)};
+  return {count,page,privateText,openerClicks,run:()=>removeCancelledEvent(page,id,async()=>valid)};
 }

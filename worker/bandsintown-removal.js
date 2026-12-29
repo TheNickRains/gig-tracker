@@ -27,7 +27,8 @@ async function removeCancelledEvent(page, id, current, stage = () => {}, targetU
       return {
         editor:count('form.event-form'), footer:count('.event-buttons'), deleteButton:count('button.delete-btn'),
         formDelete:Math.min(3,namedDelete.filter(button => button.closest('form')).length),
-        dialogs:count('[role="dialog"]'), classicTitle:count('.bit-popup-title'),
+        dialogs:count('[role="dialog"]'), markedModal:count('[aria-modal="true"]'), nativeModal:count('dialog:modal'),
+        classicTitle:count('.bit-popup-title'),
         titledPane:count('.popup-content .bit-popup-title:has(+ .bit-popup-description)'),
         classicReason:count('.delete-reason-options input[name="reason"]'),
         classicReasonOption:count('li[role="option"][value="CANCELED"]'),
@@ -48,7 +49,44 @@ async function removeCancelledEvent(page, id, current, stage = () => {}, targetU
   // Only the editable pane puts the event-removal description directly after the title.
   const legacyTitle = page.locator('[role="dialog"][aria-modal="true"] .popup-content .bit-popup-title:has(+ .bit-popup-description):visible').filter({hasText:title});
   if (!await modern.count() && !await legacyTitle.count()) {
-    if (await page.locator('[role="dialog"]:visible, [aria-modal="true"]:visible, .bit-popup-title:visible').count()) return needsCheck('other-dialog', 'Another dialog is open in the editor.');
+    const otherDialog = page.locator('dialog:modal, [role="dialog"]:visible, [aria-modal="true"]:visible, .bit-popup-title:visible');
+    const modalCandidates = page.locator('dialog:modal, [aria-modal="true"], [role="dialog"][aria-describedby^="event-"][aria-describedby$="-delete-description"], [role="dialog"]:has(.bit-popup-title)');
+    const hasOpenModal = () => modalCandidates.evaluateAll(elements => {
+      if (!elements.length) return false;
+      const displayed = node => node.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}) && node.getClientRects().length > 0;
+      const visibleChildren = (root,selector) => [...root.querySelectorAll(selector)].filter(displayed);
+      const forms = visibleChildren(document,'form.event-form');
+      const form = forms.length === 1 ? forms[0] : null;
+      const footers = form ? visibleChildren(form,'.event-buttons') : [];
+      const buttons = footers.length === 1 ? visibleChildren(footers[0],'button.delete-btn') : [];
+      const button = buttons.length === 1 ? buttons[0] : null;
+      const editorDialog = button?.type === 'button' && button.textContent.trim() === 'Delete' &&
+        visibleChildren(form,'input[name="start_time"]').length === 1 ?
+        button.closest('dialog:modal, [role="dialog"], [aria-modal="true"]') : null;
+      return elements.some(element => {
+        // A modal can contain the actual single-page editor. Exempt only that editor's
+        // immediate dialog; each separate dialog, including a nested one, is still checked.
+        if (element === editorDialog && element.contains(form) &&
+            !element.matches('[aria-describedby^="event-"][aria-describedby$="-delete-description"]') &&
+            !visibleChildren(element,'.bit-popup-title, .delete-reason-options, [id^="event-"][id$="-delete-description"]').length) return false;
+        if (element.matches('dialog:modal')) return true;
+        if (element.closest('[inert], [aria-hidden="true"]') || !displayed(element)) return false;
+        const rect = element.getBoundingClientRect();
+        let left = Math.max(rect.left, 0), right = Math.min(rect.right, innerWidth);
+        let top = Math.max(rect.top, 0), bottom = Math.min(rect.bottom, innerHeight);
+        for (let parent = element.parentElement; parent && right > left && bottom > top; parent = parent.parentElement) {
+          const style = getComputedStyle(parent);
+          const bounds = parent.getBoundingClientRect();
+          if (style.overflowX !== 'visible') { left = Math.max(left,bounds.left); right = Math.min(right,bounds.right); }
+          if (style.overflowY !== 'visible') { top = Math.max(top,bounds.top); bottom = Math.min(bottom,bounds.bottom); }
+        }
+        return right > left && bottom > top;
+      });
+    });
+    const modalIssue = () => needsCheck('other-dialog', 'Another modal is open in the editor.');
+    const obstruction = () => needsCheck('delete-opener-obstructed', 'The event editor’s Delete button could not receive a normal click.');
+    const hasDialog = await otherDialog.count() > 0;
+    if (hasDialog && await hasOpenModal()) return modalIssue();
     stage('opening the stored event removal dialog');
     let opener = page.locator('.event-buttons button.delete-btn:visible');
     if (!await opener.count()) {
@@ -57,8 +95,15 @@ async function removeCancelledEvent(page, id, current, stage = () => {}, targetU
     }
     if (await opener.count() !== 1) return needsCheck('delete-opener-count', 'The event editor did not show one Delete button.');
     if (!await opener.isEnabled() || (await opener.innerText()).trim() !== 'Delete') return needsCheck('delete-opener-state', 'The editor’s Delete button was disabled or its label changed.');
+    if (hasDialog) {
+      // A mounted nonmodal panel may coexist with the editor. Test the actual pointer target
+      // without clicking the panel or bypassing the browser's actionability checks.
+      await guard();
+      try { await opener.click({...timeout,trial:true}); } catch { return obstruction(); }
+    }
+    if (await otherDialog.count() && await hasOpenModal()) return modalIssue();
     await guard();
-    await opener.click(timeout);
+    try { await opener.click(timeout); } catch { return obstruction(); }
     await modern.or(legacyTitle).first().waitFor({state:'visible',...timeout}).catch(() => {});
   }
   const modernCount = await modern.count(), legacyCount = await legacyTitle.count();
