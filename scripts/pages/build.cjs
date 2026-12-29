@@ -1,5 +1,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
+const { createHash } = require('node:crypto');
 const { publicConfigScript } = require('./public-config.cjs');
 
 const app = path.resolve(__dirname, '../../app');
@@ -26,7 +27,15 @@ function buildPages(output, env) {
     throw new Error('Use an empty output directory or the previous Pages build directory');
   }
   for (const asset of assets) fs.copyFileSync(path.join(app, asset), path.join(output, asset));
-  for (const [name, source] of Object.entries(documents)) fs.copyFileSync(path.join(app, source), path.join(output, name));
+  for (const [name, source] of Object.entries(documents)) {
+    const document = fs.readFileSync(path.join(app, source), 'utf8');
+    // Returning browsers may keep the unversioned script for four hours.
+    const html = name === 'app.html' ? document.replace('src="/draft-store.js"', () => {
+      const version = createHash('sha256').update(fs.readFileSync(path.join(output, 'draft-store.js'))).digest('hex').slice(0, 12);
+      return 'src="/draft-store.js?v=' + version + '"';
+    }) : document;
+    fs.writeFileSync(path.join(output, name), html);
+  }
   for (const [name, content] of Object.entries(metadata)) fs.writeFileSync(path.join(output, name), content);
   fs.copyFileSync(path.join(__dirname, 'worker.mjs'), path.join(output, '_worker.js'));
 }

@@ -10,7 +10,11 @@
     function merge(rows){
       for(const remote of rows){
         const local=records[remote.pipeline_entry_id];
-        if(local && local.request_id===remote.request_id && local.version!==null && remote.version<local.version)continue;
+        const sameRequest = local && local.request_id === remote.request_id && local.version != null;
+        if (sameRequest && remote.version < local.version) continue;
+        if (sameRequest && !local.dirty && remote.version === local.version &&
+            local.body === remote.body && local.subject === remote.subject &&
+            local.angle === remote.angle && local.ai_draft === remote.ai_draft) continue;
         if(!local || !local.dirty){records[remote.pipeline_entry_id]={...remote,revision:(local?.revision||0)+1,dirty:false};}
         else if(local.version!==remote.version){local.conflict=remote;}
       }

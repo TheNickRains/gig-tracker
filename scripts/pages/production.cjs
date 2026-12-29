@@ -1,5 +1,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
+const { createHash } = require('node:crypto');
 const { buildPages } = require('./build.cjs');
 const { publicConfigScript, publicOrigin } = require('./public-config.cjs');
 
@@ -63,16 +64,25 @@ async function verifyPages(origin, expectedConfig, request = fetch) {
     ['/', '<title>Gig Collective —'], ['/app', '<title>Gig Collective</title>'],
     ['/terms', '<title>Terms of Service'], ['/privacy', '<strong>Cloudflare</strong>'],
   ];
+  let draftVersion;
   for (const [route, marker] of pages) {
     const response = await fetchAsset(origin, route, /text\/html/i, request);
-    if (!(await response.text()).includes(marker)) throw new Error(`Unexpected document at ${route}`);
+    const html = await response.text();
+    if (!html.includes(marker)) throw new Error(`Unexpected document at ${route}`);
+    if (route === '/app') {
+      draftVersion = html.match(/src="\/draft-store\.js\?v=([\da-f]{12})"/)?.[1];
+      if (!draftVersion) throw new Error('The booking app is missing its versioned draft script');
+    }
   }
   const sw = await fetchAsset(origin, '/sw.js', javascript, request);
   if (sw.headers.get('service-worker-allowed') !== '/' || !(await sw.text()).includes('notificationclick')) {
     throw new Error('Unexpected service worker content or scope');
   }
-  const drafts = await fetchAsset(origin, '/draft-store.js', javascript, request);
-  if (!(await drafts.text()).includes('createDraftStore')) throw new Error('Unexpected /draft-store.js');
+  const drafts = await fetchAsset(origin, '/draft-store.js?v=' + draftVersion, javascript, request);
+  const source = await drafts.text();
+  if (!source.includes('createDraftStore') || createHash('sha256').update(source).digest('hex').slice(0, 12) !== draftVersion) {
+    throw new Error('The draft script differs from the version requested by the booking app');
+  }
   const manifest = await (await fetchAsset(origin, '/manifest.json', /json/i, request)).json();
   if (manifest.start_url !== '/app' || !Array.isArray(manifest.icons) || !manifest.icons.length) {
     throw new Error('Unexpected app manifest');
