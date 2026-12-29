@@ -31,7 +31,7 @@ test('a stale event ID or calendar revision prevents submission', async t => {
         changeAfterSelection: condition==='revision changed',
       });
       if (condition === 'revision changed') await assert.rejects(fixture.run(), /no longer current/);
-      else assert.equal((await fixture.run()).status, 'review');
+      else assert.match((await fixture.run()).issue, condition==='different editor'?/\[event-path\]/:/\[dialog-count\]/);
       assert.equal(fixture.count.submits, 0);
     });
   }
@@ -40,7 +40,7 @@ test('a stale event ID or calendar revision prevents submission', async t => {
 test('a sharing prompt or new notification control blocks final confirmation', async t => {
   for (const layout of ['legacy','modern']) await t.test(layout, async () => {
     const fixture=removalFixture(layout, {notify:true});
-    assert.equal((await fixture.run()).status, 'review');
+    assert.match((await fixture.run()).issue, /\[dialog-notifications\]/);
     assert.equal(fixture.count.submits, 0);
     assert.equal(fixture.count.notifications, 0);
   });
@@ -48,7 +48,7 @@ test('a sharing prompt or new notification control blocks final confirmation', a
 
 test('a dropdown that fails to commit its reason never submits', async () => {
   const fixture=removalFixture('legacy', {commitReason:false});
-  assert.equal((await fixture.run()).status, 'review');
+  assert.match((await fixture.run()).issue, /\[reason-selection\]/);
   assert.equal(fixture.count.submits, 0);
 });
 
@@ -61,26 +61,26 @@ test('an unconfirmed removal sends one confirmation and returns to review', asyn
 
 test('a clipped legacy menu never selects its hidden option', async () => {
   const fixture=removalFixture('legacy', {clipped:true});
-  assert.equal((await fixture.run()).status,'review');
+  assert.match((await fixture.run()).issue, /\[reason-menu-clipped\]/);
   assert.equal(fixture.count.reasonSelections,0);
   assert.equal(fixture.count.submits,0);
 });
 test('an aria-only notification checkbox blocks an otherwise unchanged dialog', async () => {
   const fixture = removalFixture('modern', {ariaNotify:true});
-  assert.equal((await fixture.run()).status, 'review');
+  assert.match((await fixture.run()).issue, /\[dialog-toggle\]/);
   assert.equal(fixture.count.submits, 0);
   assert.equal(fixture.count.notifications, 0);
 });
 
 test('an unfamiliar dialog title blocks the final confirmation', async () => {
   const fixture = removalFixture('modern', {title:'Send a cancellation announcement?'});
-  assert.equal((await fixture.run()).status, 'review');
+  assert.match((await fixture.run()).issue, /\[dialog-title\]/);
   assert.equal(fixture.count.submits, 0);
 });
 
 test('an already open dialog for another event stays untouched', async () => {
   const fixture = removalFixture('modern', {dialogId:'23456',alreadyOpen:true});
-  assert.equal((await fixture.run()).status, 'review');
+  assert.match((await fixture.run()).issue, /\[other-dialog\]/);
   assert.equal(fixture.count.opens, 0);
   assert.equal(fixture.count.submits, 0);
 });
@@ -99,18 +99,50 @@ test('an accepted click timeout verifies the stored receipt with a single submis
   assert.equal(fixture.count.submits, 1);
 });
 
+test('the classic form is identified when its clipped progress fallback duplicates the title', async () => {
+  const fixture = removalFixture('legacy', {alreadyOpen:true});
+  assert.equal(await fixture.page.locator('.bit-popup-title:visible').filter({hasText:title}).count(), 2);
+  assert.equal((await fixture.run()).status, 'verified');
+  assert.equal(fixture.count.opens, 0);
+  assert.equal(fixture.count.submits, 1);
+});
+
+test('a guard explains the mismatch and logs only structural counts', async t => {
+  const fixture = removalFixture('legacy', {description:'A private unauthorized replacement',alreadyOpen:true});
+  const log = t.mock.method(console, 'info', () => {});
+  const result = await fixture.run();
+  assert.equal(result.status, 'review');
+  assert.match(result.issue, /\[dialog-description-text\]/);
+  assert.equal(fixture.count.submits, 0);
+  assert.equal(log.mock.callCount(), 1);
+  const [label, message] = log.mock.calls[0].arguments;
+  assert.equal(label, 'Bandsintown removal guard:');
+  const diagnostic = JSON.parse(message);
+  assert.deepEqual(Object.keys(diagnostic).sort(), ['code','controls']);
+  assert.equal(diagnostic.code, 'dialog-description-text');
+  assert.deepEqual(diagnostic.controls, {
+    editor:1, footer:1, deleteButton:1, formDelete:1, dialogs:1, classicTitle:2, titledPane:1, classicReason:1,
+    classicReasonOption:1, classicMenu:'hidden', modernDescription:0, expandedPicker:0, listbox:0, confirm:1,
+  });
+  for (const privateValue of [fixture.privateText, 'A private unauthorized replacement', original]) {
+    assert.equal((message + result.issue).includes(privateValue), false);
+  }
+});
+
 // Mirrors the controls exposed by the two artist editor layouts. The classic picker keeps
 // its options in the DOM while clipped. The modern picker portals the listbox outside the dialog.
 function removalFixture(layout, options = {}) {
   const { runInNewContext } = require('node:vm');
   const modern=layout==='modern';
   const count={opens:0,reasonSelections:0,submits:0,notifications:0,eventReads:0};
+  const privateText = 'Private Artist Name / private@example.invalid / private input';
   const dialogTitle=options.title || title;
   const dialogId=options.dialogId || id;
   let url=options.path || original, open=Boolean(options.alreadyOpen), expanded=false, selected=false, valid=true, receipt=false;
   const visible={
     empty:()=>false, page:()=>true, opener:()=>!open && url===original,
     modern:()=>open && modern, legacy:()=>open && !modern, legacyTitle:()=>open && !modern,
+    bothLegacyTitles:()=>open && !modern?2:0,
     dialogTitle:()=>open, existingDialog:()=>open, description:()=>open, confirm:()=>open, picker:()=>open, legacyMenu:()=>open && !modern,
     legacyOption:()=>open && !modern, innerButton:()=>open && !modern && expanded,
     list:()=>open && modern && expanded, option:()=>open && modern && expanded,
@@ -119,15 +151,16 @@ function removalFixture(layout, options = {}) {
   const matches=(pattern,value)=>typeof pattern==='string'?pattern===value:pattern?.test(value);
   function locator(key) {
     return {
-      count:async()=>Number(Boolean(visible[key]?.())),
+      count:async()=>Number(visible[key]?.() || 0),
       isVisible:async()=>Boolean(visible[key]?.()), isEnabled:async()=>Boolean(visible[key]?.()),
       first(){return this;}, or(){return this;}, waitFor:async()=>{},
-      filter(opts) { return opts.hasText && key==='legacyTitle' && !matches(opts.hasText,dialogTitle) ? locator('empty') : this; },
+      filter(opts) { return opts.hasText && ['legacyTitle','bothLegacyTitles'].includes(key) && !matches(opts.hasText,dialogTitle) ? locator('empty') : this; },
       locator(selector) {
         if (key==='page') {
           if (selector.includes('[role="dialog"]') && selector.includes('aria-describedby="event-'+dialogId+'-delete-description"')) return locator('modern');
           if (selector==='[role="dialog"]:visible, [aria-modal="true"]:visible, .bit-popup-title:visible') return locator('existingDialog');
-          if (selector==='.bit-popup-title:visible') return locator('legacyTitle');
+          if (selector==='.bit-popup-title:visible') return locator('bothLegacyTitles');
+          if (selector==='[role="dialog"][aria-modal="true"] .popup-content .bit-popup-title:has(+ .bit-popup-description):visible') return locator('legacyTitle');
           if (selector==='.event-buttons button.delete-btn:visible') return locator('opener');
         }
         if (key==='legacyTitle' && selector==='xpath=..') return locator('legacy');
@@ -153,7 +186,7 @@ function removalFixture(layout, options = {}) {
         return locator('empty');
       },
       innerText:async()=>({
-        description,dialogTitle,legacyTitle:dialogTitle,opener:'Delete',confirm:'Delete',picker:selected?canceled:'Select',
+        description:options.description || description,dialogTitle,legacyTitle:dialogTitle,opener:'Delete',confirm:'Delete',picker:selected?canceled:'Select',
         modern:[dialogTitle,description,options.notify?'Notify my followers':''].join(' '),
         legacy:[dialogTitle,description,options.notify?'Notify my followers':''].join(' '),
       })[key]||'',
@@ -192,7 +225,31 @@ function removalFixture(layout, options = {}) {
       receipt=receipt && options.receipt!==false;
       url=receipt?root+'upcoming':next;
     },
-    evaluate:async fn=>runInNewContext('('+fn.toString()+')()',{history:{state:{state:{eventDeletedOrCancelled:receipt}}}}),
+    evaluate:async fn=>{
+      const counts = {
+        'form.event-form':1, '.event-buttons':1, 'button.delete-btn':1, '[role="dialog"]':open?1:0,
+        '.bit-popup-title':open && !modern?2:0, '.delete-reason-options':open && !modern?1:0,
+        '.popup-content .bit-popup-title:has(+ .bit-popup-description)':open && !modern?1:0,
+        '.delete-reason-options input[name="reason"]':open && !modern?1:0,
+        '.delete-reason-options .bit-dropdown-options > ul':open && !modern?1:0,
+        'li[role="option"][value="CANCELED"]':open && !modern?1:0,
+        '[id^="event-"][id$="-delete-description"]':open && modern?1:0,
+        '[role="dialog"] [role="combobox"][aria-expanded="true"]':open && modern && expanded?1:0,
+        '[role="listbox"]':open && modern && expanded?1:0,
+      };
+      const node = {getClientRects:()=>[{}],value:privateText,textContent:privateText,innerText:privateText};
+      const button = (textContent,scope)=>({...node,textContent,closest:selector=>selector===scope});
+      const buttons = [button('Delete','form'), button(privateText,'form')];
+      if (open) buttons.push(button('Delete','[role="dialog"]'));
+      const document = {
+        querySelectorAll:selector=>selector==='button' ? buttons : Array.from({length:counts[selector] || 0},()=>node),
+        body:node, cookie:privateText,
+      };
+      return runInNewContext('('+fn.toString()+')()', {
+        history:{state:{state:{eventDeletedOrCancelled:receipt}}},document,
+        getComputedStyle:()=>({visibility:'visible',overflowY:expanded?'auto':'hidden'}), location:{href:url},
+      });
+    },
   });
-  return {count,run:()=>removeCancelledEvent(page,id,async()=>valid)};
+  return {count,page,privateText,run:()=>removeCancelledEvent(page,id,async()=>valid)};
 }
