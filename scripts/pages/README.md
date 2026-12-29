@@ -1,6 +1,6 @@
 # Gig Collective on Cloudflare Pages
 
-The build uses Node 18 or later. Set `SUPABASE_URL` and `SUPABASE_ANON_KEY` in the build environment. The key can be a Supabase publishable key or a legacy anon key. Set `WORKER_PUBLIC_URL` to the public HTTPS origin of the Gig Collective API. Omitting it keeps the current Railway API as the client fallback. The same setting works with `npm start`.
+The build uses Node 18 or later. Set `SUPABASE_URL` and `SUPABASE_ANON_KEY` in the build environment. The key can be a Supabase publishable key or a legacy anon key. Set `WORKER_PUBLIC_URL` to the public HTTPS origin of the Gig Collective API. The default is `https://gig-collective-api.thenickrains.workers.dev`. The same setting works with `npm start`.
 
 Run `npm run build:pages`. The deployable directory is `dist/pages`. To select another empty output directory, run `npm run build:pages -- /path/to/output`. `/config.js` is generated at build time. Rebuild and redeploy when any public setting changes. Only these public values belong in the frontend build environment.
 

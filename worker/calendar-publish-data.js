@@ -52,11 +52,13 @@ function clockRange(value) {
   return { time: start.time, zone: start.zone || end.zone };
 }
 
+const zoneFormats = new Map();
 function localParts(timestamp, zone) {
-  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+  if (!zoneFormats.has(zone)) zoneFormats.set(zone, new Intl.DateTimeFormat('en-US', {
     timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit',
     hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZoneName: 'short',
-  }).formatToParts(timestamp).map(part => [part.type, part.value]));
+  }));
+  const parts = Object.fromEntries(zoneFormats.get(zone).formatToParts(timestamp).map(part => [part.type, part.value]));
   return {
     date: [parts.year, parts.month, parts.day].join('-'),
     time: parts.hour + ':' + parts.minute,

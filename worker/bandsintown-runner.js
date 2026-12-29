@@ -6,7 +6,9 @@ const origin = new URL(process.env.SHOW_SYNC_URL);
 const token = process.env.SHOW_SYNC_RUNNER_TOKEN;
 if (origin.protocol !== 'https:' || !token || token.length < 32) throw new Error('Set SHOW_SYNC_URL and SHOW_SYNC_RUNNER_TOKEN.');
 const bearer = 'Bearer ' + token;
-const operate = createHostedOperator();
+const operate = createHostedOperator(process.env, {
+  connect: endpoint => require('playwright-core').chromium.connectOverCDP(endpoint, { timeout: 12000 }),
+});
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function api(action, body) {

@@ -25,7 +25,7 @@ The full intent and behavioral contract live in [`knowledge base/agent-framework
 | `supabase/` | Postgres schema + numbered migrations. RLS keeps pipelines private; venue intel is shared. |
 | `knowledge base/` | Design system, UX spec, decision journal, agent framework. **Code is the source of truth** — some docs trail it. |
 
-Gemini handles drafting. Supabase provides authentication and stores the booking data. Deploy the [web app on Cloudflare Pages](scripts/pages/README.md) and run the [worker and Bandsintown browser on an always-on Docker host](deploy/linux/README.md).
+Gemini handles drafting. Supabase provides authentication and stores the booking data. Production runs the [web app on Cloudflare Pages](scripts/pages/README.md) and the [calendar API and Bandsintown browser on Cloudflare Workers](deploy/cloudflare/README.md). A [Docker Compose deployment](deploy/linux/README.md) is also available.
 
 ## Run locally
 

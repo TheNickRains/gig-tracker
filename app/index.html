@@ -1207,6 +1207,11 @@
             <div><span class="badge badge-waiting" id="publishing-mode">Calendar preview</span><p id="publishing-next"></p></div>
             <a class="publishing-link" href="https://artists.bandsintown.com/" target="_blank" rel="noopener">Open Bandsintown for Artists <i class="ti ti-external-link" aria-hidden="true"></i></a>
           </div>
+          <div id="publishing-browser" hidden>
+            <button type="button" class="publishing-button" id="publishing-browser-start" onclick="connectPublishingBrowser('start')">Connect Bandsintown</button>
+            <a class="publishing-link" id="publishing-browser-viewer" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" hidden>Open private sign-in</a>
+            <button type="button" class="publishing-button" id="publishing-browser-finish" onclick="connectPublishingBrowser('finish')" hidden>Finish sign-in</button>
+          </div>
           <div class="publishing-filters" role="group" aria-label="Filter shows">
             <button type="button" class="publishing-filter" id="publishing-upcoming" aria-pressed="true" onclick="setPublishingFilter('upcoming')">Upcoming</button>
             <button type="button" class="publishing-filter" id="publishing-review" aria-pressed="false" onclick="setPublishingFilter('review')">Needs review</button>
@@ -3047,7 +3052,7 @@ function draftSubjectFor(p){ // your subject if you wrote one; blank falls back 
 }
 
 // ── Slice C: AI drafting (Gemini lives in the worker; the key never reaches the browser) ──
-var WORKER_URL = (globalThis.GIG_CONFIG && globalThis.GIG_CONFIG.WORKER_URL) || 'https://gig-worker-production.up.railway.app';
+var WORKER_URL = (globalThis.GIG_CONFIG && globalThis.GIG_CONFIG.WORKER_URL) || 'https://gig-collective-api.thenickrains.workers.dev';
 function aiDraft(id, channel) {
   var p = dealFor(id), revision=drafts.get(p.uuid).revision, request=(aiRequests[p.uuid]||0)+1; aiRequests[p.uuid]=request;
   showToast('Drafting with AI…');
@@ -4314,19 +4319,66 @@ async function loadPublishingInbox(){
     ? rows.slice(0, publishingLimit).map(function(row){ return publishingRow(row, result?.mode); }).join('')
     : '<li class="publishing-row publishing-meta">' + (filter === 'review' ? 'No shows need review.' : filter === 'off' ? 'No upcoming dates are held back.' : 'No upcoming shows.') + '</li>';
   document.getElementById('publishing-more').hidden = rows.length <= publishingLimit;
+  var browserTools = document.getElementById('publishing-browser');
+  browserTools.hidden = !result?.browserLogin;
   if (result) {
     document.getElementById('publishing-mode').textContent =
       result.mode === 'preview' ? 'Preview only' : result.mode === 'pilot' ? 'One-show trial' : 'Automatic publishing';
-    document.getElementById('publishing-next').textContent = result.mode === 'preview'
+    document.getElementById('publishing-next').textContent = result.browserLogin
+      ? (result.runnerConnected ? 'Bandsintown is connected.' : 'Connect the Nick Rains artist account to publish shows.')
+      : result.mode === 'preview'
       ? 'Use Copy trial ID on one show, then sign in to the hosted Bandsintown browser.'
       : result.runnerConnected ? 'Bandsintown browser connected.' : 'Check that the hosted browser is running and signed in to Bandsintown.';
+    if (result.browserLogin) {
+      document.getElementById('publishing-browser-start').textContent = result.signingIn ? 'Refresh sign-in link' : result.runnerConnected ? 'Reconnect Bandsintown' : 'Connect Bandsintown';
+      document.getElementById('publishing-browser-finish').hidden = !result.signingIn;
+      if (!result.signingIn) {
+        var viewer = document.getElementById('publishing-browser-viewer');
+        viewer.hidden = true;
+        viewer.removeAttribute('href');
+      }
+    }
   }
+}
+async function connectPublishingBrowser(action){
+  var feedback = document.getElementById('publishing-feedback');
+  var start = document.getElementById('publishing-browser-start');
+  var finish = document.getElementById('publishing-browser-finish');
+  var viewer = document.getElementById('publishing-browser-viewer');
+  var artist = ME;
+  start.disabled = finish.disabled = true;
+  feedback.textContent = action === 'start' ? 'Opening a private browser…' : 'Checking your artist dashboard…';
+  try {
+    var session = (await sb.auth.getSession()).data.session;
+    if (!session) throw new Error('Sign in to Gig Collective first.');
+    var response = await fetch(WORKER_URL + '/calendar-publish/browser/' + action, {
+      method:'POST', headers:{ Authorization:'Bearer ' + session.access_token }, cache:'no-store'
+    });
+    var result = await response.json();
+    if (artist !== ME) return;
+    if (!response.ok) throw new Error(result.error || 'Could not connect the private browser.');
+    if (action === 'start') {
+      var url = new URL(result.viewerUrl);
+      if (url.origin !== 'https://live.browser.run') throw new Error('The sign-in link could not be verified.');
+      viewer.href = url.href;
+      viewer.hidden = finish.hidden = false;
+      viewer.focus();
+      feedback.textContent = 'Open private sign-in, sign in to Nick Rains in the viewer, then select Finish sign-in here within five minutes.';
+    } else {
+      viewer.removeAttribute('href');
+      viewer.hidden = finish.hidden = true;
+      feedback.textContent = 'Bandsintown connected.';
+      await loadPublishingInbox();
+    }
+  } catch (error) {
+    feedback.textContent = error.message || 'Try again shortly.';
+  } finally { start.disabled = finish.disabled = false; }
 }
 async function copyPublishingTrial(button){
   var id = button.dataset.publishingEvent;
   try {
     await navigator.clipboard.writeText(id);
-    showToast('Trial ID copied. Paste it into SHOW_SYNC_PILOT_EVENT_ID in Railway.');
+    showToast('Trial ID copied. Use it for the publisher’s SHOW_SYNC_PILOT_EVENT_ID setting.');
   } catch {
     showToast('Copy this trial ID manually: ' + id, true);
   }

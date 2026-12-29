@@ -26,7 +26,7 @@ function createCalendarPublisher(deps, env = process.env) {
   const statePath = 'calendar_publish_state?' + filtered('artist_id', artist);
   const showsPath = 'calendar_publish_shows?' + filtered('artist_id', artist);
   const calendar = 'https://www.googleapis.com/calendar/v3/calendars/' + encodeURIComponent(calendarId) + '/events';
-  const sockets = new WebSocketServer({ noServer: true, maxPayload: 4096 });
+  const sockets = deps.managed ? null : new WebSocketServer({ noServer: true, maxPayload: 4096 });
   let running = false;
   let rescan = false;
   let wakeAgain = false;
@@ -52,13 +52,14 @@ function createCalendarPublisher(deps, env = process.env) {
     return current;
   }
   const wake = () => {
+    if (!sockets) return;
     for (const socket of sockets.clients) {
       if (socket.readyState === WebSocket.OPEN && socket.bufferedAmount < 4096) socket.send('pending');
     }
   };
 
   function scheduleReviewCheck(delay) {
-    if (!live || closed || Date.now() + delay >= reviewDue) return;
+    if (deps.managed || !live || closed || Date.now() + delay >= reviewDue) return;
     clearTimeout(reviewTimer);
     reviewDue = Date.now() + delay;
     reviewTimer = setTimeout(() => {
@@ -161,8 +162,13 @@ function createCalendarPublisher(deps, env = process.env) {
     if (!selected?.cursor) throw new Error('Calendar returned no sync token');
 
     const now = Date.now();
-    const options = {
-      now, timeZone: selected.timeZone, resolveVenue: deps.resolveVenue,
+    // Repeated occurrences at the same venue share one Google Places lookup.
+    const places = new Map();
+    const options = { now, timeZone: selected.timeZone };
+    if (deps.resolveVenue) options.resolveVenue = async (venue, title) => {
+      const key = JSON.stringify([venue, venue.venue || title]);
+      if (!places.has(key)) places.set(key, await deps.resolveVenue(venue, title));
+      return places.get(key);
     };
     const project = new Map();
     const existing = await deps.get(showsPath + '&select=event_id,series_id,listing,status,bandsintown_id&order=event_id.asc');
@@ -298,20 +304,25 @@ function createCalendarPublisher(deps, env = process.env) {
           .map(channel => channel.expiration));
         const renewing = expires - Date.now() <= DAY;
         const token = await calendarAccessToken();
-        const expiration = renewing ? await replaceWatch(current, token) : expires;
         // Full watch-renewal reconciliation also extends indefinite recurrences.
         scanAll ||= renewing || !current.cursor;
+        // In cron mode a failed full pass must remain due on the next invocation.
+        // Keep the old watch expiry until that reconciliation has succeeded.
+        let expiration = expires;
+        if (renewing && !deps.managed) expiration = await replaceWatch(current, token);
         await sync(current, token, scanAll);
+        if (renewing && deps.managed) expiration = await replaceWatch(current, token);
         const latest = await state();
         wakeAgain ||= latest.received > latest.processed;
         retry = 1000;
         if (closed) return;
-        timer = setTimeout(() => void process(true), Math.max(1000, expiration - Date.now() - DAY));
+        if (!deps.managed) timer = setTimeout(() => void process(true), Math.max(1000, expiration - Date.now() - DAY));
         if (wakeAgain) clearTimeout(timer);
       } while (wakeAgain);
     } catch (error) {
       if (closed) return;
       rescan ||= scanAll;
+      if (deps.managed) throw error;
       console.error('Show publishing sync:', error.message);
       timer = setTimeout(() => void process(), retry);
       retry = Math.min(retry * 2, 300000);
@@ -330,13 +341,22 @@ function createCalendarPublisher(deps, env = process.env) {
       return response(req, res, 403, { error: 'Publishing runner unavailable' });
     }
     const current = await state();
+    const syncing = running || (deps.managed && action !== 'result' && await deps.managed.isSyncing());
+    if (action === 'pending') {
+      if (syncing || current.received > current.processed) return response(req, res, 200, { pending: false });
+      const active = await deps.get(showsPath + '&status=eq.working&select=event_id&limit=1');
+      if (active.length) return response(req, res, 200, { pending: false });
+      const waiting = await deps.get(showsPath + '&status=eq.pending' + (pilot ? '&' + filtered('event_id', pilot) : '') + '&select=event_id&limit=1');
+      return response(req, res, 200, { pending: waiting.length > 0 });
+    }
     if (action === 'claim') {
       // Process already-received Calendar data before dispatching a job.
-      if (running || current.received > current.processed) {
-        setTimeout(wake, 1000);
+      if (syncing || current.received > current.processed) {
+        if (!deps.managed) setTimeout(wake, 1000);
         return response(req, res, 409, { error: 'Calendar is syncing' });
       }
       const [job] = await deps.rpc('calendar_publish_claim', { p_artist: artist, p_pilot_event: pilot });
+      if (deps.managed) return response(req, res, 200, { job: job || null });
       if (job) {
         clearTimeout(leaseWake);
         leaseWake = setTimeout(wake, 10 * 60000 + 1000);
@@ -361,7 +381,7 @@ function createCalendarPublisher(deps, env = process.env) {
     const path = showsPath + '&' + filtered('event_id', result.event_id);
     const [job] = await deps.get(path + '&limit=1');
     if (action === 'check') {
-      return response(req, res, 200, { current: !running && current.received === current.processed &&
+      return response(req, res, 200, { current: !syncing && current.received === current.processed &&
         job?.status === 'working' && job.revision === result.revision });
     }
     if (!job || action !== 'result') return response(req, res, 404);
@@ -417,6 +437,7 @@ function createCalendarPublisher(deps, env = process.env) {
         await deps.rpc('calendar_publish_receive', { p_artist: artist });
         response(req, res, 204);
         if (running) wakeAgain = true;
+        else if (deps.managed) deps.managed.waitUntil(deps.managed.syncShows(false));
         else void process();
         return;
       }
@@ -453,19 +474,26 @@ function createCalendarPublisher(deps, env = process.env) {
         wake();
         return response(req, res, 202);
       }
+      if (deps.managed && ['/calendar-publish/browser/start', '/calendar-publish/browser/finish'].includes(pathname)) {
+        if (await deps.user(req) !== artist) return response(req, res, 403);
+        const browser = deps.managed.browser();
+        const result = pathname.endsWith('/start') ? await browser.start() : await browser.finish();
+        return response(req, res, result.status, await result.json());
+      }
       if (pathname === '/calendar-publish/status') {
         if (await deps.user(req) !== artist) return response(req, res, 403);
         await state();
         const mode = live ? (pilot ? 'pilot' : 'live') : 'preview';
         return response(req, res, 200, {
-          mode, runnerConnected: [...sockets.clients].some(socket => socket.readyState === WebSocket.OPEN),
+          mode, ...(deps.managed ? await deps.managed.browser().status() : { runnerConnected: [...sockets.clients].some(socket => socket.readyState === WebSocket.OPEN) }),
         });
       }
       if (pathname === '/calendar-publish/reconcile') {
         if (await deps.user(req) !== artist) return response(req, res, 403);
         await state();
         response(req, res, 202);
-        void process(true);
+        if (deps.managed) deps.managed.waitUntil(deps.managed.syncShows(true));
+        else void process(true);
         return;
       }
       if (pathname.startsWith('/calendar-publish/runner/')) return await runner(req, res, pathname.split('/').at(-1));
@@ -518,10 +546,23 @@ function createCalendarPublisher(deps, env = process.env) {
     clearTimeout(timer);
     clearTimeout(leaseWake);
     clearInterval(heartbeat);
-    for (const socket of sockets.clients) socket.terminate();
-    sockets.close();
+    for (const socket of sockets?.clients || []) socket.terminate();
+    sockets?.close();
   }
-  return { attach, route, start, close };
+  async function scheduled(full = false) {
+    await deps.createState({ artist_id: artist, calendar_id: calendarId });
+    await process(full);
+    if (live) {
+      // Match the database claim's expired-lease recovery, even when sign-in is pending.
+      const stale = encodeURIComponent(new Date(Date.now() - 10 * 60000).toISOString());
+      await deps.patch(showsPath + '&status=eq.working&started_at=lt.' + stale, {
+        status: 'review', issue: 'The browser disconnected before verifying the result. Check Bandsintown before retrying.',
+        updated_at: new Date().toISOString(),
+      });
+      await checkUncertainSaves();
+    }
+  }
+  return { attach, route, start, close, scheduled };
 }
 
 module.exports = { createCalendarPublisher };
