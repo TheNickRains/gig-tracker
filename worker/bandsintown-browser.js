@@ -1,3 +1,4 @@
+const { removeCancelledEvent } = require('./bandsintown-removal');
 const { prepareEventForm, submitLocationDialog, venueMatchesListing, venueIsMapped, venueStreet } = require('./bandsintown-event-form');
 const { futureRemoval, lookupPublishedEvent, eventDescription, eventTitleMatches, calendarVenueName, UNCERTAIN_SAVE_ISSUE } = require('./bandsintown-published');
 const { DEFAULT_GEMINI_MODEL, thinkingConfig } = require('./gemini');
@@ -565,6 +566,10 @@ function createHostedOperator(env = process.env, dependencies = {}) {
           return review('Bandsintown did not open the single-page Add Event form. Check the hosted browser before retrying this show.');
         }
       }
+      if (removing && job.listing.calendarRemoval === 'cancelled') {
+        const cancel = dependencies.removeCancelledEvent || removeCancelledEvent;
+        return await cancel(page, storedId, () => onStoredEvent(page,storedId) && check(), value => { stage = value; }, target);
+      }
       for (let i = 0; i < 36; i++) {
         if (!isArtistPage(page.url())) return review('Open Nick Rains → Events in the hosted browser and check for this show before retrying. The runner left the artist dashboard.');
         if (await page.locator('input[type=password]').first().isVisible()) return review(REVIEW_SIGN_IN);
@@ -655,6 +660,9 @@ function createHostedOperator(env = process.env, dependencies = {}) {
         }
         const control = step.name.trim().replace(/\s+/g, ' ').slice(0, 64);
         stage = `${step.action} on “${control}”`;
+        if (removing && [control,step.value].some(value => /^(?:this event was )?cancel(?:l)?ed$/i.test(String(value || '').trim()))) {
+          return review('Calendar did not mark this event canceled. Check the removal reason for this listing.');
+        }
         const activating = step.action === 'click' || (step.action === 'press' && ['Enter', 'Space'].includes(step.value));
         const submitForm = activating && step.role === 'button' && SAVE_EVENT.test(control);
         if (!onTarget()) return review('Open the matching event form in the hosted Bandsintown dashboard before retrying.');

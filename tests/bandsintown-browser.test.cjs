@@ -141,7 +141,7 @@ test('a save may continue in an explicit confirmation dialog only', async () => 
   }
 });
 
-function hostedFixture({ feeds = [], onSave, onModel, onLoad, receipt, inspect, calendarShow = listing, detailControls } = {}) {
+function hostedFixture({ feeds = [], onSave, onModel, onLoad, receipt, inspect, removeCancelledEvent, calendarShow = listing, detailControls } = {}) {
   let url = artist + '/events/past';
   let removed = false;
   const calls = { adds: 0, saves: 0, reads: 0, model: 0, loads: [], actions: [] };
@@ -198,6 +198,7 @@ function hostedFixture({ feeds = [], onSave, onModel, onLoad, receipt, inspect, 
       assert.ok(next, 'Unexpected public listing lookup');
       return next;
     },
+    removeCancelledEvent,
     inspectSubmission: inspect || (async () => ({})), wait: async () => {},
     fetch: async (_url, req) => {
       calls.model++;
@@ -372,9 +373,14 @@ test('stored removals require an independently matched upcoming show and exact d
   const calendarShow = { ...listing, date: '2090-11-27', timeZone: 'UTC', showAt: '2090-11-27T19:00:00Z', calendarRemoval: 'cancelled' };
   const job = { operation: 'remove', bandsintown_id: '1234' };
   const feeds = [{ status: 'matched', id: '1234' }];
-  const deleted = hostedFixture({ calendarShow, feeds, onModel: () => ({ action: 'click', role: 'button', name: 'Delete' }) });
+  let removals = 0;
+  const deleted = hostedFixture({ calendarShow, feeds, removeCancelledEvent: async (page,id,current) => {
+    assert.equal(page.url(),artist+'/events/1234?version=single-page');
+    assert.equal(id,'1234');assert.equal(await current(),true);removals++;return {status:'verified'};
+  } });
   assert.deepEqual(await deleted.run(job), { status: 'verified' });
-  assert.deepEqual(deleted.calls.actions, ['Delete']);
+  assert.equal(removals,1);
+  assert.equal(deleted.calls.model,0);
   for (const target of [upcoming, artist + '/events/2222']) {
     const redirected = hostedFixture({ calendarShow, feeds, onLoad: (_target, setUrl) => setUrl(target) });
     assert.equal((await redirected.run(job)).status, 'review');
