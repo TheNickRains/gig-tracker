@@ -50,6 +50,16 @@ test('publishing preview labels doors and advertised show time separately', () =
  assert.match(row,/Doors 8:00 PM · Free/);
 });
 
+test('a held removal names the action and binds approval to the displayed revision', () => {
+ const { c } = appHarness();
+ const row = { event_id:'show-9', revision:'shown-revision', operation:'remove', status:'review', bandsintown_id:'123',
+  listing:{ title:'The Reserve', calendarRemoval:'cancelled', date:'2099-01-01', time:'19:00',
+   timeZone:'America/New_York', showAt:'2099-01-02T00:00:00Z' } };
+ assert.match(c.publishingRow(row,'live'), /data-removal-revision="shown-revision"[^>]*>Approve Bandsintown removal/);
+ assert.doesNotMatch(c.publishingRow({...row,listing:null},'live'), /Approve Bandsintown removal|Retry Bandsintown/);
+ assert.doesNotMatch(c.publishingRow({...row,bandsintown_id:null},'live'), /Approve Bandsintown removal/);
+});
+
 test('the preview supplies a one-show trial ID and keeps fixes on flagged rows', () => {
  const { c } = appHarness();
  const ready = c.publishingRow({ event_id:'show-42', status:'preview', listing:{ title:'The Reserve' } }, 'preview');

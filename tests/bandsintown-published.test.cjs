@@ -13,6 +13,16 @@ const event = {
 };
 const found = { status: 'matched', id: '101' };
 
+test('removal identity requires the active artist, stored ID, matching time and mapped venue even when ticket details changed', () => {
+  const verify = (candidate, expectedId = '101') => matchPublishedEvents([candidate], { ...listing, ticketPrice:'$25' }, expectedId, { identityOnly:true });
+  assert.deepEqual(verify(event), found);
+  for (const candidate of [{...event, datetime:'2026-11-27T21:00:00'}, {...event, status:'cancelled'}, {...event, artist_id:'2'},
+    {...event, venue:{...event.venue, street_address:'850 Southard Street'}}, {...event,venue:{...event.venue,latitude:'',longitude:''}}]) {
+    assert.notEqual(verify(candidate).status,'matched');
+  }
+  assert.notEqual(verify(event,'102').status,'matched');
+});
+
 test('matches one public event by artist, precise venue-local start, name, city and street', () => {
   assert.deepEqual(matchPublishedEvents([event], listing), found);
   assert.deepEqual(matchPublishedEvents([event, { ...event }], listing), found);

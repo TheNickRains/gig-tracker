@@ -1,5 +1,5 @@
 const { prepareEventForm, submitLocationDialog, venueMatchesListing, venueIsMapped, venueStreet } = require('./bandsintown-event-form');
-const { lookupPublishedEvent, eventDescription, eventTitleMatches, calendarVenueName, UNCERTAIN_SAVE_ISSUE } = require('./bandsintown-published');
+const { futureRemoval, lookupPublishedEvent, eventDescription, eventTitleMatches, calendarVenueName, UNCERTAIN_SAVE_ISSUE } = require('./bandsintown-published');
 const DASHBOARD_HOSTS = new Set(['artists.bandsintown.com', 'www.artists.bandsintown.com', 'manager.bandsintown.com']);
 const ARTIST_PATH = '/artists/3251702';
 const UPCOMING_PATH = ARTIST_PATH + '/events/upcoming';
@@ -478,7 +478,10 @@ function createHostedOperator(env = process.env, dependencies = {}) {
     return { action: 'review', issue: 'Open the hosted Bandsintown viewer and share the current screen. The browser model could not identify the next control. Check Upcoming Events for this show before retrying.' };
   }
 
-  return async function operate(job, check) {
+  return async function operate(job, checkRevision) {
+    const removing = job.operation === 'remove';
+    if (removing && !futureRemoval(job.listing)) return review('Check the original Calendar change and upcoming show date before removing this Bandsintown listing.');
+    const check = removing ? () => Date.parse(job.listing.showAt) > Date.now() && checkRevision() : checkRevision;
     if (job.operation === 'remove' && !job.bandsintown_id) {
       return review('Open Bandsintown and find the previously published listing before attempting removal.');
     }
@@ -505,7 +508,7 @@ function createHostedOperator(env = process.env, dependencies = {}) {
       return route.continue();
     };
     const signal = AbortSignal.timeout(7 * 60000);
-    const readListing = () => lookup(job.listing, { expectedId: storedId, signal, appId: env.SHOW_SYNC_BANDSINTOWN_APP_ID });
+    const readListing = () => lookup(job.listing, { expectedId: storedId, identityOnly: removing, signal, appId: env.SHOW_SYNC_BANDSINTOWN_APP_ID });
     const verified = id => ({ status: 'verified', bandsintown_id: id });
     async function reconcileSave(issue) {
       // An earlier revision of an existing listing may already look identical in
@@ -537,6 +540,10 @@ function createHostedOperator(env = process.env, dependencies = {}) {
         await page.waitForURL(url => isArtistPage(url.href), { timeout: 4000 }).catch(() => {});
       }
       if (!isArtistPage(page.url()) || await page.locator('input[type=password]').first().isVisible()) return review(REVIEW_SIGN_IN);
+      if (removing) {
+        const found = await readListing();
+        if (found.status !== 'matched' || found.id !== storedId) return review('Confirm the stored Bandsintown event ID, upcoming date, time and venue before removing this listing.');
+      }
       const history = [];
       const attempts = new Map();
       const data = { operation: job.operation, listing: job.listing, bandsintown_id: job.bandsintown_id };

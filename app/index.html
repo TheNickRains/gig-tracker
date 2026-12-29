@@ -4256,8 +4256,15 @@ function publishingRow(row, mode){
     ? '<a class="publishing-link" href="https://www.bandsintown.com/e/' + row.bandsintown_id + '" target="_blank" rel="noopener">View on Bandsintown</a>' : '';
   var ticketLink = !show.exclusion && /^https:\/\//.test(show.ticketUrl || '')
     ? '<a class="publishing-link" href="' + esc(show.ticketUrl) + '" target="_blank" rel="noopener">Ticket link</a>' : '';
-  var retry = (mode === 'pilot' || mode === 'live') && row.status === 'review' && !show.validationIssue && (show.title || row.bandsintown_id)
-    ? '<button type="button" class="publishing-button" data-publishing-event="' + esc(row.event_id) + '" onclick="retryPublishing(this)">Retry Bandsintown</button>' : '';
+  var removing = row.operation === 'remove';
+  var canRetry = removing
+    ? eventLink && row.revision && show.timeZone && show.date && show.time && Date.parse(show.showAt) > Date.now() &&
+      ['cancelled','ineligible','absent'].includes(show.calendarRemoval)
+    : show.title || row.bandsintown_id;
+  var retry = (mode === 'pilot' || mode === 'live') && row.status === 'review' && !show.validationIssue && canRetry
+    ? '<button type="button" class="publishing-button" data-publishing-event="' + esc(row.event_id) + '"' +
+      (removing ? ' data-removal-revision="' + esc(row.revision) + '"' : '') + ' onclick="retryPublishing(this)">' +
+      (removing ? 'Approve Bandsintown removal' : 'Retry Bandsintown') + '</button>' : '';
   var trial = mode === 'preview' && row.status === 'preview' && /^[\w-]{1,512}$/.test(row.event_id || '')
     ? '<button type="button" class="publishing-button" data-publishing-event="' + esc(row.event_id) +
       '" onclick="copyPublishingTrial(this)"><i class="ti ti-copy" aria-hidden="true"></i> Copy trial ID</button>' : '';
@@ -4277,7 +4284,7 @@ async function loadPublishingInbox(){
   var artist = ME, request = ++publishingRequest, filter = publishingFilter;
   var cutoff = new Date().toISOString();
   var includesUpcoming = ['preview','pending','working','published','review'];
-  var fields = 'event_id,listing,status,issue,calendar_link,bandsintown_id';
+  var fields = 'event_id,revision,operation,listing,status,issue,calendar_link,bandsintown_id';
   var items = sb.from('calendar_publish_shows').select(fields).eq('artist_id', artist);
   if (filter === 'off') items = items.gte('listing->>showAt',cutoff).not('listing->>exclusion','is',null);
   else if (filter === 'review') items = items.eq('status','review');
@@ -4388,7 +4395,10 @@ function reconcilePublishing(event){
   requestPublishing('reconcile', 'Calendar check requested.');
 }
 function retryPublishing(button){
-  requestPublishing('retry?event=' + encodeURIComponent(button.dataset.publishingEvent), 'Bandsintown retry queued.');
+  var route = 'retry?event=' + encodeURIComponent(button.dataset.publishingEvent);
+  var revision = button.dataset.removalRevision;
+  if (revision) route += '&revision=' + encodeURIComponent(revision);
+  requestPublishing(route, revision ? 'Bandsintown removal queued.' : 'Bandsintown retry queued.');
 }
 async function requestPublishing(route, message){
   var feedback = document.getElementById('publishing-feedback');
