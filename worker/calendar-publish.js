@@ -237,24 +237,43 @@ function createCalendarPublisher(deps, env = process.env) {
     }
   }
 
+  async function updateChannels(previous, channels) {
+    // Compare the tail before swapping the array so overlapping workers cannot
+    // erase a registration. Only channel IDs and presence checks go in the URL.
+    let path = statePath + '&channels->' + previous.length + '=is.null';
+    if (previous.length) {
+      const last = previous.at(-1);
+      const field = 'channels->' + (previous.length - 1) + '->>';
+      path += '&' + filtered(field + 'id', last.id) + '&' + field + 'resourceId=' +
+        (last.resourceId ? 'not.is.null' : 'is.null');
+    }
+    const changed = await deps.patch(path, { channels });
+    if (!changed.length) throw new Error('Calendar watch changed during registration');
+  }
+
   async function replaceWatch(current, token) {
-    const channels = current.channels.filter(channel => channel.expiration > Date.now());
-    const watch = { id: randomUUID(), token: randomUUID() + randomUUID(), expiration: Date.now() + 7 * DAY };
+    const now = Date.now();
+    const channels = current.channels.filter(channel => channel.expiration > now);
+    if (channels.some(channel => channel.address && !channel.resourceId)) {
+      throw new Error('Calendar watch registration in progress');
+    }
+    // A stopped worker must release its in-flight registration promptly.
+    const watch = { id: randomUUID(), token: randomUUID() + randomUUID(), address: address.href, expiration: now + 60000 };
+    const pending = [...channels, watch];
     // Persist first because Google can deliver the initial push before watch returns.
-    await deps.patch(statePath, { channels: [...channels, watch] });
+    await updateChannels(current.channels, pending);
     try {
       const watched = await google(calendar + '/watch', token, {
-        id: watch.id, token: watch.token, type: 'web_hook', address: address.href, expiration: String(watch.expiration),
+        id: watch.id, token: watch.token, type: 'web_hook', address: watch.address, expiration: String(now + 7 * DAY),
       });
-      watch.expiration = Number(watched?.expiration);
-      watch.resourceId = watched?.resourceId;
-      if (!watch.resourceId || !Number.isFinite(watch.expiration) || watch.expiration <= Date.now()) {
+      const expiration = Number(watched?.expiration);
+      if (!watched?.resourceId || !Number.isFinite(expiration) || expiration <= Date.now()) {
         throw new Error('Calendar watch did not return an active channel');
       }
-      await deps.patch(statePath, { channels: [...channels, watch] });
-      return watch.expiration;
+      await updateChannels(pending, [...channels, { ...watch, resourceId: watched.resourceId, expiration }]);
+      return expiration;
     } catch (error) {
-      await deps.patch(statePath, { channels });
+      await updateChannels(pending, channels);
       throw error;
     }
   }
@@ -272,7 +291,11 @@ function createCalendarPublisher(deps, env = process.env) {
         scanAll = rescan;
         rescan = false;
         const current = await state();
-        const expires = Math.max(0, ...current.channels.filter(channel => channel.resourceId).map(channel => channel.expiration));
+        // Legacy channels have no recorded target. Register this address once
+        // and keep earlier channels valid until expiry for a host rollback.
+        const expires = Math.max(0, ...current.channels
+          .filter(channel => channel.resourceId && channel.address === address.href)
+          .map(channel => channel.expiration));
         const renewing = expires - Date.now() <= DAY;
         const token = await calendarAccessToken();
         const expiration = renewing ? await replaceWatch(current, token) : expires;

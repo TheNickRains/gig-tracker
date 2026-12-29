@@ -4,8 +4,10 @@
 
 # Runtime config holds the (public) anon key; keep it out of git so deploys
 # stay the source of truth and the service_role key never sneaks in here.
-# In production the server generates /config.js from Railway env vars instead.
+# Production generates /config.js from the public deployment settings.
 app/config.js
+dist/pages/
+.wrangler/
 
 # Node
 node_modules/

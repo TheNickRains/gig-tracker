@@ -922,7 +922,7 @@ async function fetchSiteText(url) {
 
 // ── /ai/draft: the app asks Gemini to write the outreach (Slice C) ──
 const pulseCache = new Map(); // venueId -> {summary, count, ts}
-const ALLOWED_ORIGINS = ["https://gig.nicholasrains.com", "https://gig-tracker-production.up.railway.app"];
+const ALLOWED_ORIGINS = ["https://gig.nicholasrains.com", "https://gig-collective.pages.dev", "https://gig-tracker-production.up.railway.app"];
 function corsHeaders(req) {
   const o = req.headers.origin || "";
   return {

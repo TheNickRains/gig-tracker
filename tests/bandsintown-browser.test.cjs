@@ -447,7 +447,7 @@ test('a signed-out browser leaves a sign-in tab open for the owner', async () =>
   const job = { operation: 'upsert', listing: { title: 'Test show' } };
   const result = await operate(job, async () => true);
   assert.equal(result.status, 'review');
-  assert.match(result.issue, /private Railway browser viewer.*Retry Bandsintown/);
+  assert.match(result.issue, /private Bandsintown browser viewer.*Retry Bandsintown/);
   assert.equal(url, 'https://artists.bandsintown.com/en-US/account/login');
   assert.deepEqual(await operate(job, async () => true), result);
   assert.deepEqual(tabs, [page]);

@@ -3047,7 +3047,7 @@ function draftSubjectFor(p){ // your subject if you wrote one; blank falls back 
 }
 
 // ── Slice C: AI drafting (Gemini lives in the worker; the key never reaches the browser) ──
-var WORKER_URL = 'https://gig-worker-production.up.railway.app';
+var WORKER_URL = (globalThis.GIG_CONFIG && globalThis.GIG_CONFIG.WORKER_URL) || 'https://gig-worker-production.up.railway.app';
 function aiDraft(id, channel) {
   var p = dealFor(id), revision=drafts.get(p.uuid).revision, request=(aiRequests[p.uuid]||0)+1; aiRequests[p.uuid]=request;
   showToast('Drafting with AI…');
@@ -4319,7 +4319,7 @@ async function loadPublishingInbox(){
       result.mode === 'preview' ? 'Preview only' : result.mode === 'pilot' ? 'One-show trial' : 'Automatic publishing';
     document.getElementById('publishing-next').textContent = result.mode === 'preview'
       ? 'Use Copy trial ID on one show, then sign in to the hosted Bandsintown browser.'
-      : result.runnerConnected ? 'Railway runner connected.' : 'Check that the Railway browser service is running and signed in to Bandsintown.';
+      : result.runnerConnected ? 'Bandsintown browser connected.' : 'Check that the hosted browser is running and signed in to Bandsintown.';
   }
 }
 async function copyPublishingTrial(button){

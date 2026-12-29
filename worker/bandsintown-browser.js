@@ -12,7 +12,7 @@ const CLOCK_VALUE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 const CONTROL_ACTIONS = ['click', 'fill', 'select', 'press'];
 const ROLES = new Set(['button', 'link', 'textbox', 'searchbox', 'combobox', 'spinbutton', 'checkbox', 'radio',
   'option', 'tab', 'menuitem', 'menuitemcheckbox', 'gridcell', 'switch']);
-const REVIEW_SIGN_IN = 'Open the private Railway browser viewer. Sign in as Nick Rains, leave the artist dashboard tab open, then click Retry Bandsintown.';
+const REVIEW_SIGN_IN = 'Open the private Bandsintown browser viewer. Sign in as Nick Rains, leave the artist dashboard tab open, then click Retry Bandsintown.';
 
 function isNewEvent(page) {
   const url = new URL(page.url());

@@ -1,0 +1,30 @@
+services:
+  worker:
+    image: gig-collective-worker-smoke
+    environment:
+      SUPABASE_URL: http://fixture-db:3000
+      SUPABASE_SERVICE_KEY: fixture
+      GOOGLE_CLIENT_ID: fixture
+      GOOGLE_CLIENT_SECRET: fixture
+      SHOW_SYNC_LIVE: "false"
+    depends_on:
+      - fixture-db
+    healthcheck:
+      interval: 2s
+
+  fixture-db:
+    image: gig-collective-worker-smoke
+    pull_policy: never
+    command: ["node", "-e", "require('node:http').createServer((req,res) => { res.setHeader('content-type','application/json'); res.end('[]') }).listen(3000)"]
+
+  bandsintown-runner:
+    environment:
+      SHOW_SYNC_BROWSER_SETUP: "true"
+    healthcheck:
+      interval: 2s
+
+networks:
+  default:
+    internal: true
+  browser:
+    internal: true

@@ -3,21 +3,20 @@ set -euo pipefail
 
 volume="${RAILWAY_VOLUME_MOUNT_PATH:-${SHOW_SYNC_BROWSER_VOLUME:-}}"
 if [[ -z "$volume" || ! -d "$volume" ]]; then
-  echo "Attach a Railway volume or set SHOW_SYNC_BROWSER_VOLUME to a mounted directory." >&2
+  echo "Set SHOW_SYNC_BROWSER_VOLUME to a mounted directory or attach a Railway volume." >&2
   exit 1
 fi
 
 profile="$volume/chromium"
+exec 9>"$volume/.bandsintown-browser.lock"
+flock -n 9 || { echo "The Bandsintown browser volume is already in use." >&2; exit 1; }
 install -d -m 700 -o pwuser -g pwuser "$profile"
-if [[ -n "${RAILWAY_VOLUME_MOUNT_PATH:-}" ]]; then
-  # Railway mounts the volume to one deployment at a time. Chromium's
-  # singleton symlinks can outlive a container that is stopped abruptly.
-  for entry in SingletonLock SingletonCookie SingletonSocket; do
-    if [[ -L "$profile/$entry" ]]; then
-      rm -- "$profile/$entry"
-    fi
-  done
-fi
+# With exclusive access to this profile, release links left by a previous container.
+for entry in SingletonLock SingletonCookie SingletonSocket; do
+  if [[ -L "$profile/$entry" ]]; then
+    rm -- "$profile/$entry"
+  fi
+done
 export DISPLAY=:99
 xvfb-runner() {
   exec gosu pwuser env -i PATH=/usr/bin:/bin HOME=/home/pwuser LANG=C.UTF-8 DISPLAY="$DISPLAY" "$@"
@@ -56,10 +55,10 @@ xvfb-runner "$chrome" --no-first-run --no-default-browser-check --no-sandbox --d
   "${start_page[@]}" &
 children+=("$!")
 
-# Login UI is reachable only from the container loopback, via Railway SSH.
+# Docker Compose publishes the viewer on the host loopback. Other hosts use SSH into the container.
 xvfb-runner x11vnc -display "$DISPLAY" -localhost -rfbport 5900 -forever -shared &
 children+=("$!")
-xvfb-runner websockify --web=/usr/share/novnc 127.0.0.1:6080 127.0.0.1:5900 &
+xvfb-runner websockify --web=/usr/share/novnc "${SHOW_SYNC_VIEWER_BIND:-127.0.0.1}:6080" 127.0.0.1:5900 &
 children+=("$!")
 
 if [[ "${SHOW_SYNC_BROWSER_SETUP:-false}" != true ]]; then

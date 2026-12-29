@@ -1,0 +1,71 @@
+name: Linux hosting
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/linux-hosting.yml'
+      - '.github/compose-linux-smoke.yaml'
+      - 'compose.yaml'
+      - 'deploy/linux/**'
+      - 'worker/**'
+
+permissions:
+  contents: read
+
+jobs:
+  containers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      COMPOSE_FILE: compose.yaml:.github/compose-linux-smoke.yaml
+      COMPOSE_PROJECT_NAME: gig-linux-smoke
+      GIG_WORKER_ENV_FILE: deploy/linux/worker.env.example
+      GIG_BROWSER_ENV_FILE: deploy/linux/browser.env.example
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build the production images
+        run: |
+          docker compose config --quiet
+          docker compose build worker bandsintown-runner
+
+      - name: Prepare an offline Chromium profile
+        run: |
+          docker compose run --rm --no-deps --pull never --entrypoint bash bandsintown-runner -ceu '
+            install -d -m 700 -o pwuser -g pwuser /data/chromium /data/chromium/Default
+            gosu pwuser bash -c "echo {} > /data/chromium/Default/Preferences"
+          '
+
+      - name: Check worker, private viewer, and Chromium
+        run: |
+          docker compose up -d --no-build --pull never --wait --wait-timeout 120
+          test "$(curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8080/)" = ok
+          curl --fail --silent --show-error --max-time 5 http://127.0.0.1:6080/vnc.html >/dev/null
+          docker compose exec -T bandsintown-runner node -e "fetch('http://127.0.0.1:9222/json/version').then(r => r.json()).then(v => { if (!v.webSocketDebuggerUrl || !v.Browser.includes('Chrome')) process.exit(1) }).catch(() => process.exit(1))"
+          docker compose exec -T -u pwuser bandsintown-runner sh -ec '
+            for attempt in $(seq 1 30); do
+              test ! -s "/data/chromium/Local State" || break
+              sleep 1
+            done
+            test -s "/data/chromium/Local State"
+            echo persisted > /data/chromium/Default/ci-profile-marker
+          '
+
+      - name: Recreate the browser with its existing volume
+        run: |
+          previous=$(docker compose ps -q bandsintown-runner)
+          docker compose up -d --force-recreate --no-build --pull never --wait --wait-timeout 120 bandsintown-runner
+          test "$previous" != "$(docker compose ps -q bandsintown-runner)"
+          docker compose exec -T -u pwuser bandsintown-runner sh -ec 'test "$(cat /data/chromium/Default/ci-profile-marker)" = persisted'
+
+      - name: Show diagnostics on failure
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --tail 50
+
+      - name: Remove the disposable stack and profile
+        if: always()
+        run: docker compose down --volumes --remove-orphans
