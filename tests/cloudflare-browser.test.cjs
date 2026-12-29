@@ -22,29 +22,34 @@ function setup(createBrowserPublisher, options = {}) {
   const page = { url: () => dashboard, context: () => context, locator: () => ({ first: () => ({ isVisible: async () => true }) }) };
   const context = { pages: () => [page], close: async () => { calls.push('close-context'); } };
   const browser = { contexts: () => [context], close: async () => { calls.push('close-browser'); } };
-  const job = { event_id: 'show-1', revision: 'one', listing: {} };
-  let result;
+  const waiting = options.jobs ? [...options.jobs] : [{ event_id: 'show-1', revision: 'one', operation: 'upsert', listing: {} }];
+  const results = [];
+  let claimed;
   const data = {
     profile, now: () => 10000,
     launch: async () => { calls.push('launch'); return browser; }, connect: async () => browser,
     confirmDashboard: async () => true, extractProfile: async () => ({ state: { opaque: true } }),
     restoredPage: async () => ({ page, context }),
     createOperator: () => async (current, check) => {
-      assert.equal(current, job); assert.equal(await check(), true);
+      assert.equal(current, claimed); assert.equal(await check(), true);
       return { status: 'verified', bandsintown_id: '38372' };
     },
     runner: async (action, body) => {
       calls.push(action);
       if (action === 'pending') return { pending: options.pending !== false };
-      if (action === 'claim') return { job };
-      if (action === 'check') { assert.deepEqual(body, { event_id: 'show-1', revision: 'one' }); return { current: true }; }
-      if (action === 'result') { result = body; return {}; }
+      if (action === 'claim') { claimed = waiting.shift(); return { job: claimed }; }
+      if (action === 'check') { assert.deepEqual(body, { event_id: claimed.event_id, revision: claimed.revision }); return { current: true }; }
+      if (action === 'result') { results.push(body); return options.resultResponse || {}; }
       throw new Error('Unexpected runner action');
     },
     ...options.deps,
   };
   const env = { SHOW_SYNC_ARTIST_ID: 'nick', SHOW_SYNC_LIVE: 'true', GEMINI_API_KEY: 'fixture', BROWSER: binding };
-  return { publisher: createBrowserPublisher(env, storage, data), calls, values, result: () => result, saved: () => saved };
+  return { publisher: createBrowserPublisher(env, storage, data), calls, values, results, result: () => results.at(-1), saved: () => saved };
+}
+
+function queuedJobs(...operations) {
+  return operations.map((operation, i) => ({ event_id: 'show-' + i, revision: 'revision-' + i, operation, listing: {} }));
 }
 
 test('no pending jobs or missing credentials consume no Cloudflare browser time', async () => {
@@ -82,6 +87,39 @@ test('ambiguous work goes to review once with its original revision', async () =
   await run.publisher.drain();
   assert.equal(run.result().status, 'review'); assert.equal(run.result().revision, 'one');
   assert.deepEqual(run.calls, ['pending', 'launch', 'claim', 'result', 'close-browser']);
+});
+
+test('one browser handles a bounded series of fresh claims and verified cancellation receipts', async () => {
+  const { createBrowserPublisher } = await load();
+  const jobs = queuedJobs('remove', 'remove', 'remove', 'remove');
+  const run = setup(createBrowserPublisher, { authenticated: true, jobs });
+  await Promise.all([run.publisher.drain(), run.publisher.drain()]);
+  const perJob = ['claim', 'check', 'result', 'saved'];
+  assert.deepEqual(run.calls, ['pending', 'launch', ...perJob, ...perJob, ...perJob, 'close-browser']);
+  assert.deepEqual(run.results.map(({ event_id, revision }) => [event_id, revision]), jobs.slice(0, 3).map(job => [job.event_id, job.revision]));
+  await run.publisher.drain();
+  assert.equal(run.result().event_id, jobs[3].event_id);
+  assert.deepEqual(run.calls.slice(-8), ['pending', 'launch', ...perJob, 'claim', 'close-browser']);
+});
+
+test('a session ends after an upsert, a superseded result, a review, or its time budget', async () => {
+  const { createBrowserPublisher } = await load();
+  const jobs = queuedJobs('remove', 'upsert', 'remove');
+  const mixed = setup(createBrowserPublisher, { authenticated: true, jobs });
+  await mixed.publisher.drain();
+  assert.deepEqual(mixed.results.map(r => r.event_id), jobs.slice(0, 2).map(job => job.event_id));
+  const stale = setup(createBrowserPublisher, { authenticated: true, jobs, resultResponse: { wait: true } });
+  await stale.publisher.drain();
+  assert.deepEqual(stale.calls, ['pending', 'launch', 'claim', 'check', 'result', 'close-browser']);
+  const review = setup(createBrowserPublisher, { authenticated: true, jobs, deps: { createOperator: () => async () => ({ status: 'review' }) } });
+  await review.publisher.drain();
+  assert.deepEqual(review.calls, ['pending', 'launch', 'claim', 'result', 'close-browser']);
+  let clock = 10000;
+  const expired = setup(createBrowserPublisher, { authenticated: true, jobs, deps: {
+    now: () => clock, extractProfile: async () => { clock += 60000; return { test: true }; },
+  } });
+  await expired.publisher.drain();
+  assert.deepEqual(expired.calls, ['pending', 'launch', 'claim', 'check', 'result', 'saved', 'close-browser']);
 });
 
 test('private sign-in persists only after the artist dashboard opens with the restored session', async () => {
