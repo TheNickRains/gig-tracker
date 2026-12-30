@@ -1,6 +1,7 @@
 const { randomUUID, timingSafeEqual } = require('node:crypto');
 const { WebSocketServer, WebSocket } = require('ws');
-const { desired, projectEvent, recurrenceEnd } = require('./calendar-publish-data');
+const { desired, projectEvent, publicUrl, recurrenceEnd } = require('./calendar-publish-data');
+const { numberedStreet } = require('./bandsintown-event-form');
 const { fetchPublishedEvents, futureRemoval, matchPublishedEvents, UNCERTAIN_SAVE_ISSUE } = require('./bandsintown-published');
 
 const DAY = 86400000;
@@ -428,6 +429,40 @@ function createCalendarPublisher(deps, env = process.env) {
 
   async function route(req, res, pathname) {
     try {
+      // Tour listings follow calendar approval, independently of Bandsintown
+      // delivery. Keep the original-only feed and show detail pages separate.
+      if (pathname === '/calendar-publish/tour' && req.method === 'GET') {
+        await state();
+        const since = Date.now() - 4 * 3600000;
+        const pilotFilter = pilot ? '&' + filtered('event_id', pilot) : '';
+        const rows = live ? await deps.get(showsPath + pilotFilter +
+          '&operation=eq.upsert&status=in.(pending,working,published,review)&listing->>validationIssue=eq.false' +
+          '&listing->>showAt=gt.' + encodeURIComponent(new Date(since).toISOString()) +
+          '&select=public_id,operation,status,bandsintown_id,listing&order=listing->>showAt.asc,public_id.asc') : [];
+        const seen = new Set();
+        const shows = [];
+        for (const { public_id, listing: s, operation, status, bandsintown_id: receipt } of rows) {
+          if (operation !== 'upsert' || !['pending','working','published','review'].includes(status) ||
+              s?.validationIssue !== false || s.exclusion || s.calendarRemoval ||
+              !s.venue || !s.city || !s.timeZone || !(Date.parse(s.showAt) > since)) continue;
+          const key = JSON.stringify([s.showAt, s.venue.trim().toLowerCase(), s.city, s.region]);
+          if (seen.has(key)) continue;
+          try { new Intl.DateTimeFormat('en-US',{timeZone:s.timeZone}); } catch { continue; }
+          seen.add(key);
+          const type = ['original', 'cover', 'busking'].includes(s.type) ? s.type : '';
+          const free = type === 'cover' || type === 'busking';
+          const street = String(s.address || '').split(/[,\n]/).find(part => numberedStreet(part));
+          shows.push({
+            id: public_id, type, venue: s.venue, city: s.city, region: s.region || '', address: street?.trim() || '',
+            showAt: s.showAt, timeZone: s.timeZone, ticketPrice: free ? 'Free' : s.ticketPrice || '',
+            ticketUrl: free ? '' : publicUrl(s.ticketUrl),
+            eventId: status === 'published' && /^\d{1,30}$/.test(receipt) ? String(receipt) : null,
+          });
+        }
+        shows.sort((a,b)=>Date.parse(a.showAt)-Date.parse(b.showAt));
+        res.writeHead(200, { 'Content-Type':'application/json', 'Access-Control-Allow-Origin':'*', 'Cache-Control':'public, max-age=60' });
+        return res.end(JSON.stringify({shows}));
+      }
       if (pathname === '/calendar-publish/public' && req.method === 'GET') {
         await state();
         const pilotFilter = pilot ? '&' + filtered('event_id', pilot) : '';

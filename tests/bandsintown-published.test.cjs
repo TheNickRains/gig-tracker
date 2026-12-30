@@ -100,6 +100,18 @@ test('a blank public event title verifies a venue display name only when it repr
   assert.equal(matchPublishedEvents([geigerEvent], { ...geiger, address: '8 Geiger Rd' }).status, 'conflict');
 });
 
+test('a booking shorthand can identify the mapped saloon when Bandsintown displays its venue name', () => {
+  const booking = { ...listing, title: 'Smokin Tuna', type: '', venue: "Smokin' Tuna Saloon", address: '313 Duval St',
+    date: '2027-01-01', time: '12:00' };
+  const published = { ...event, id: '109341309', datetime: '2027-01-01T12:00:00', title: '',
+    venue: { ...event.venue, name: "Smokin’ Tuna Saloon", street_address: '313 Duval St' } };
+  assert.deepEqual(matchPublishedEvents([published], booking), { status: 'matched', id: '109341309' });
+  assert.equal(matchPublishedEvents([published], { ...booking, type: 'original' }).status, 'needs-update');
+  assert.equal(matchPublishedEvents([{ ...published, title: 'Other billing' }], booking).status, 'needs-update');
+  assert.equal(matchPublishedEvents([published], { ...booking, address: '314 Duval St' }).status, 'conflict');
+  assert.equal(matchPublishedEvents([published], { ...booking, ticketPrice: 'Free' }).status, 'needs-update');
+});
+
 test('public notes preserve the advertised doors and admission on a form without dedicated fields', () => {
   const concert = { ...listing, description: 'Acoustic show', doors: '20:00', ticketPrice: '$15' };
   const description = 'Acoustic show\n\nDoors at 8:00 PM.\nAdmission: $15.';
