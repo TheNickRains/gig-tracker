@@ -180,6 +180,28 @@ test('an alarm obeys the pending check when another process has cleared the queu
   assert.equal(run.values.has('drainFollowup'), false);
 });
 
+test('owner catalog inspection restores a separate browser during a drain and never posts a runner result or replaces its alarm', async () => {
+  const { createBrowserPublisher } = await load();
+  let releaseRead, readStarted, launches = 0;
+  const reading = new Promise(resolve => { readStarted = resolve; });
+  const release = new Promise(resolve => { releaseRead = resolve; });
+  const closed = [];
+  const run = setup(createBrowserPublisher, { authenticated: true, jobs: queuedJobs('upsert', 'upsert'), deps: {
+    launch: async () => { const id = ++launches; return { id, close: async () => closed.push(id) }; },
+    inspectUpcoming: async () => { readStarted(); await release; return { catalogCount: 2, checks: [] }; },
+  } });
+  const result = run.publisher.checkUpcoming([], []);
+  await reading;
+  assert.equal((await run.publisher.checkUpcoming([], [])).status, 409);
+  await run.publisher.drain();
+  const scheduled = run.values.get('alarm');
+  releaseRead();
+  assert.equal((await result).status, 200);
+  assert.equal(run.values.get('alarm'), scheduled);
+  assert.equal(run.results.length, 1);
+  assert.deepEqual(closed, [2, 1]);
+});
+
 test('an uncertain Save stays in review while the next eligible job uses a fresh session', async () => {
   const { createBrowserPublisher } = await load();
   const { UNCERTAIN_SAVE_ISSUE } = require('../worker/bandsintown-published');

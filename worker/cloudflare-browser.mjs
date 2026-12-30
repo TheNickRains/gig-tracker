@@ -27,6 +27,7 @@ export class BrowserPublisher extends DurableObject {
     });
   }
   status() { return this.publisher.status(); }
+  checkUpcoming(targets, anchors) { return this.publisher.checkUpcoming(targets, anchors); }
   start() { return this.publisher.start(); }
   finish() { return this.publisher.finish(); }
   drain() { return this.publisher.drain(); }

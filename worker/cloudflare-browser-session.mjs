@@ -1,5 +1,6 @@
 import hosted from './bandsintown-browser.js';
 import published from './bandsintown-published.js';
+import upcoming from './bandsintown-upcoming.js';
 
 const { ENTRY, dashboardUrl, isArtistPage } = hosted;
 const loginLifetime = 5 * 60_000;
@@ -95,6 +96,26 @@ export function createBrowserPublisher(env, storage, deps) {
   const owner = env.SHOW_SYNC_ARTIST_ID;
   const profile = deps.profile || profileStore(storage, owner);
   let busy = false;
+  let inspecting = false;
+
+  async function checkUpcoming(targets, anchors) {
+    if (inspecting) return reply(409, { error: 'A Bandsintown Upcoming check is already running.' });
+    inspecting = true;
+    let browser;
+    try {
+      if (!profile.exists() || await storage.get('signInRequired')) return reply(409, { error: 'Connect the artist account before checking Upcoming Events.' });
+      browser = await launch();
+      const { page } = await restore(browser, profile.read());
+      const result = await (deps.inspectUpcoming || upcoming.inspectUpcoming)(page, ready, targets, anchors);
+      return reply(200, result);
+    } catch (error) {
+      const reason = ['catalog', 'artist', 'dashboard', 'partial', 'list did not load', 'heading count'].includes(error.message) ? error.message : 'page';
+      return reply(503, { error: 'Could not verify the complete signed-in Upcoming Events list (' + reason + '). The shows remain in review.' });
+    } finally {
+      if (browser) await browser.close().catch(() => {});
+      inspecting = false;
+    }
+  }
 
   async function closeLogin(login) {
     if (!login) return;
@@ -227,6 +248,7 @@ export function createBrowserPublisher(env, storage, deps) {
   }
 
   return {
+    checkUpcoming,
     async status() {
       const login = await currentLogin(storage, now);
       return { runnerConnected: profile.exists() && !await storage.get('signInRequired'), browserLogin: true, signingIn: !!login && login.owner === owner };

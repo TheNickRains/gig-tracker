@@ -3,6 +3,7 @@ const { WebSocketServer, WebSocket } = require('ws');
 const { desired, projectEvent, publicUrl, recurrenceEnd } = require('./calendar-publish-data');
 const { numberedStreet } = require('./bandsintown-event-form');
 const { fetchPublishedEvents, futureRemoval, matchPublishedEvents, UNCERTAIN_SAVE_ISSUE } = require('./bandsintown-published');
+const { reviewIssues } = require('./bandsintown-upcoming');
 
 const DAY = 86400000;
 const filtered = (key, value) => key + '=eq.' + encodeURIComponent(value);
@@ -539,6 +540,30 @@ function createCalendarPublisher(deps, env = process.env) {
         if (!changed.length) return response(req, res, 409);
         wake();
         return response(req, res, 202);
+      }
+      if (deps.managed && pathname === '/calendar-publish/browser/check-upcoming') {
+        if (!live || await deps.user(req) !== artist) return response(req, res, 403);
+        await state();
+        const query = showsPath + (pilot ? '&' + filtered('event_id', pilot) : '') +
+          '&operation=eq.upsert&status=eq.review&bandsintown_id=is.null&listing->>validationIssue=eq.false' +
+          '&listing->>showAt=gt.' + encodeURIComponent(new Date().toISOString()) +
+          '&select=event_id,revision,listing,issue&order=listing->>showAt.asc';
+        const rows = (await deps.get(query)).filter(r => reviewIssues.has(r.issue) && r.listing?.venue && r.listing.city &&
+          /^\d{4}-\d{2}-\d{2}$/.test(r.listing.date) && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(r.listing.time)).slice(0, 5);
+        if (!rows.length) return response(req, res, 409, { error: 'There are no held saves to check.' });
+        const receipts = await deps.get(showsPath + '&operation=eq.upsert&status=eq.published&bandsintown_id=not.is.null' +
+          '&listing->>showAt=gt.' + encodeURIComponent(new Date().toISOString()) + '&select=bandsintown_id&order=updated_at.desc&limit=12');
+        const anchors = [...new Set(receipts.map(r => r.bandsintown_id).filter(id => /^\d{1,30}$/.test(id || '')))];
+        if (anchors.length < 2) return response(req, res, 409, { error: 'There are too few current artist receipts to verify this catalog.' });
+        const targets = rows.map(({ event_id: eventId, listing: { date, time, venue, city } }) => ({ eventId, date, time, venue, city }));
+        const result = await deps.managed.browser().checkUpcoming(targets, anchors);
+        if (result.ok) {
+          const current = await deps.get(query);
+          if (rows.some(r => !current.some(c => c.event_id === r.event_id && c.revision === r.revision && c.issue === r.issue))) {
+            return response(req, res, 409, { error: 'Calendar changed while checking these shows. Run the check again.' });
+          }
+        }
+        return response(req, res, result.status, await result.json());
       }
       if (deps.managed && ['/calendar-publish/browser/start', '/calendar-publish/browser/finish'].includes(pathname)) {
         if (await deps.user(req) !== artist) return response(req, res, 403);
