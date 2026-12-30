@@ -1227,6 +1227,11 @@
             <button type="button" class="publishing-filter" id="publishing-review" aria-pressed="false" onclick="setPublishingFilter('review')">Needs review</button>
             <button type="button" class="publishing-filter" id="publishing-off" aria-pressed="false" onclick="setPublishingFilter('off')">Held back</button>
           </div>
+          <div id="publishing-catalog" hidden>
+            <button type="button" class="publishing-button" id="publishing-catalog-check" onclick="checkPublishingCatalog()">Check Bandsintown Upcoming Events</button>
+            <p class="publishing-meta" id="publishing-catalog-status" role="status"></p>
+            <ul class="publishing-list" id="publishing-catalog-results"></ul>
+          </div>
           <ul class="publishing-list" id="publishing-rows"></ul>
           <form class="publishing-footer" onsubmit="reconcilePublishing(event)">
             <button type="button" id="publishing-more" class="publishing-button" onclick="showMorePublishing()" hidden>Show more</button>
@@ -4417,6 +4422,46 @@ function publishingTime(time){
   var hour = Number(parts[1]);
   return (hour % 12 || 12) + ':' + parts[2] + (hour < 12 ? ' AM' : ' PM');
 }
+var publishingCatalogOwner = null;
+var publishingCatalogReviewIssues = [
+  'The Save was attempted, but publication could not be confirmed. Check the listing in Upcoming Events before retrying.',
+  'Bandsintown flagged a possible duplicate. Check the matching listing in Upcoming Events.',
+  'Bandsintown stopped during checking the published listings. Check the current screen in the hosted viewer and confirm whether this show appears in Upcoming Events before retrying.'
+];
+function catalogFinding(check){
+  var labels = {absent:'No matching listing',listed:'Matching listing found',conflict:'Possible conflicting listing'};
+  var details = [check.date, publishingTime(check.time), check.venue].filter(Boolean).join(' · ');
+  var alternatives = Array.isArray(check.alternatives) ? check.alternatives.map(function(alternative){
+    return '<li>' + esc([alternative.date, publishingTime(alternative.time), alternative.venue, alternative.city, alternative.status].filter(Boolean).join(' · ')) + '</li>';
+  }).join('') : '';
+  return '<li class="publishing-row"><strong>' + esc(details) + '</strong><p class="publishing-meta">' +
+    (Object.hasOwn(labels, check.status) ? labels[check.status] : 'Could not verify this listing') + '</p>' +
+    (alternatives ? '<ul aria-label="Related listings">' + alternatives + '</ul>' : '') + '</li>';
+}
+async function checkPublishingCatalog(){
+  var artist = ME, button = document.getElementById('publishing-catalog-check');
+  var status = document.getElementById('publishing-catalog-status'), list = document.getElementById('publishing-catalog-results');
+  if (!artist || publishingCatalogOwner !== artist || button.disabled) return;
+  button.disabled = true;
+  list.innerHTML = '';
+  status.textContent = 'Checking the artist dashboard…';
+  try {
+    var session = (await sb.auth.getSession()).data.session;
+    if (session?.user?.id !== artist) throw new Error('Sign in to Gig Collective with the publishing account.');
+    var response = await fetch(WORKER_URL + '/calendar-publish/browser/check-upcoming', {
+      method:'POST', headers:{Authorization:'Bearer ' + session.access_token}, cache:'no-store'
+    });
+    var result = await response.json();
+    if (artist !== ME || artist !== publishingCatalogOwner) return;
+    if (!response.ok) throw new Error(result.error || 'Could not check the artist dashboard.');
+    if (!Array.isArray(result.checks) || !Number.isFinite(Date.parse(result.checkedAt)) || !Number.isInteger(result.catalogCount)) throw new Error('Bandsintown returned an incomplete check.');
+    var checked = new Date(result.checkedAt).toLocaleString();
+    status.textContent = result.checks.length ? 'Checked ' + checked + ' against ' + result.catalogCount + ' upcoming artist listings.' : 'No held additions to check.';
+    list.innerHTML = result.checks.map(catalogFinding).join('');
+  } catch (error) {
+    if (artist === ME && artist === publishingCatalogOwner) status.textContent = error.message || 'Could not check the artist dashboard.';
+  } finally { if (artist === publishingCatalogOwner) button.disabled = false; }
+}
 function publishingRow(row, mode){
   var show = row.listing || {};
   var labels = { preview:'Ready to publish', review:'Needs review', pending:'Queued', working:'Publishing', published:'Published', removed:'Removed', ignored:'Held back' };
@@ -4483,9 +4528,12 @@ async function loadPublishingInbox(){
       .eq('operation','upsert').in('status',includesUpcoming).gte('listing->>showAt',cutoff),
     sb.from('calendar_publish_shows').select('event_id',{ count:'exact',head:true }).eq('artist_id',artist).eq('status','review'),
     sb.from('calendar_publish_shows').select('event_id',{ count:'exact',head:true }).eq('artist_id',artist)
-      .gte('listing->>showAt',cutoff).not('listing->>exclusion','is',null)
+      .gte('listing->>showAt',cutoff).not('listing->>exclusion','is',null),
+    filter === 'review' ? sb.from('calendar_publish_shows').select('event_id',{count:'exact',head:true}).eq('artist_id',artist)
+      .eq('operation','upsert').eq('status','review').is('bandsintown_id',null).eq('listing->>validationIssue','false')
+      .gt('listing->>showAt',cutoff).in('issue',publishingCatalogReviewIssues) : {count:0}
   ]);
-  if (artist !== ME || request !== publishingRequest || results.some(function(result){ return result.error; })) return;
+  if (artist !== ME || request !== publishingRequest || results.slice(0, 4).some(function(result){ return result.error; })) return;
   var counts = { upcoming:results[1].count || 0, review:results[2].count || 0, off:results[3].count || 0 };
   var inbox = document.getElementById('publishing-inbox');
   if (!inbox) return;
@@ -4500,6 +4548,13 @@ async function loadPublishingInbox(){
     }
   } catch {}
   if (artist !== ME || request !== publishingRequest) return;
+  if (artist !== publishingCatalogOwner) {
+    publishingCatalogOwner = artist;
+    document.getElementById('publishing-catalog-check').disabled = false;
+    document.getElementById('publishing-catalog-status').textContent = '';
+    document.getElementById('publishing-catalog-results').innerHTML = '';
+  }
+  document.getElementById('publishing-catalog').hidden = !(filter === 'review' && results[4].count && result?.mode === 'live' && result.browserLogin && result.runnerConnected && !result.signingIn);
   inbox.hidden = !result && !counts.upcoming && !counts.review && !counts.off;
   if (inbox.hidden) return;
   document.getElementById('publishing-summary').textContent = counts.upcoming + ' upcoming · ' + counts.review + ' to review';
