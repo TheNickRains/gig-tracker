@@ -65,7 +65,8 @@ function eventTitleMatches(value, venue, listing) {
   // In venue display mode the title field is blank. A Calendar venue shorthand
   // such as "Geiger Key" still identifies the scheduled "Geiger Key Marina".
   if (display === title || display === title + ' ' + city || title === display + ' ' + city) return true;
-  return display === words(listing.venue) && display === title + ' marina';
+  if (display !== words(listing.venue)) return false;
+  return display === title + ' marina' || (listing.type !== 'original' && display === title + ' saloon');
 }
 
 function doorTimeLabel(value) {

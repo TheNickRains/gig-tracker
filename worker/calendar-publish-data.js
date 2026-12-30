@@ -225,4 +225,4 @@ function recurrenceEnd(event, now) {
   return null;
 }
 
-module.exports = { desired, projectEvent, recurrenceEnd };
+module.exports = { desired, projectEvent, publicUrl, recurrenceEnd };
