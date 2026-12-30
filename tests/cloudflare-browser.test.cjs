@@ -36,7 +36,7 @@ function setup(createBrowserPublisher, options = {}) {
     },
     runner: async (action, body) => {
       calls.push(action);
-      if (action === 'pending') return { pending: options.pending !== false };
+      if (action === 'pending') return { pending: options.pending !== false && waiting.length > 0 };
       if (action === 'claim') { claimed = waiting.shift(); return { job: claimed }; }
       if (action === 'check') { assert.deepEqual(body, { event_id: claimed.event_id, revision: claimed.revision }); return { current: true }; }
       if (action === 'result') { results.push(body); return options.resultResponse || {}; }
@@ -77,7 +77,7 @@ test('the managed browser preserves the claim, revision check and verified provi
   const { createBrowserPublisher } = await load();
   const run = setup(createBrowserPublisher, { authenticated: true });
   await Promise.all([run.publisher.drain(), run.publisher.drain()]);
-  assert.deepEqual(run.calls, ['pending', 'launch', 'claim', 'check', 'result', 'saved', 'close-browser']);
+  assert.deepEqual(run.calls, ['pending', 'launch', 'claim', 'check', 'result', 'saved', 'close-browser', 'pending']);
   assert.deepEqual(run.result(), { event_id: 'show-1', revision: 'one', status: 'verified', bandsintown_id: '38372' });
 });
 
@@ -92,12 +92,14 @@ test('ambiguous work goes to review once with its original revision', async () =
 test('one browser handles a bounded series of fresh claims and verified cancellation receipts', async () => {
   const { createBrowserPublisher } = await load();
   const jobs = queuedJobs('remove', 'remove', 'remove', 'remove');
-  const run = setup(createBrowserPublisher, { authenticated: true, jobs });
+  let clock = 10000;
+  const run = setup(createBrowserPublisher, { authenticated: true, jobs, deps: { now: () => clock } });
   await Promise.all([run.publisher.drain(), run.publisher.drain()]);
   const perJob = ['claim', 'check', 'result', 'saved'];
-  assert.deepEqual(run.calls, ['pending', 'launch', ...perJob, ...perJob, ...perJob, 'close-browser']);
+  assert.deepEqual(run.calls, ['pending', 'launch', ...perJob, ...perJob, ...perJob, 'close-browser', 'pending']);
   assert.deepEqual(run.results.map(({ event_id, revision }) => [event_id, revision]), jobs.slice(0, 3).map(job => [job.event_id, job.revision]));
-  await run.publisher.drain();
+  clock = run.values.get('alarm');
+  await run.publisher.alarm();
   assert.equal(run.result().event_id, jobs[3].event_id);
   assert.deepEqual(run.calls.slice(-8), ['pending', 'launch', ...perJob, 'claim', 'close-browser']);
 });
@@ -119,7 +121,81 @@ test('a session ends after an upsert, a superseded result, a review, or its time
     now: () => clock, extractProfile: async () => { clock += 60000; return { test: true }; },
   } });
   await expired.publisher.drain();
-  assert.deepEqual(expired.calls, ['pending', 'launch', 'claim', 'check', 'result', 'saved', 'close-browser']);
+  assert.deepEqual(expired.calls, ['pending', 'launch', 'claim', 'check', 'result', 'saved', 'close-browser', 'pending']);
+});
+
+test('alarm continuations stay serial and bounded while eligible work remains', async () => {
+  const { createBrowserPublisher } = await load();
+  const jobs = queuedJobs(...Array(12).fill('upsert'));
+  let clock = 10000;
+  const run = setup(createBrowserPublisher, { authenticated: true, jobs, deps: { now: () => clock } });
+  await run.publisher.drain();
+  await run.publisher.drain(); // A second cron does not skip the cooling interval.
+  assert.equal(run.results.length, 1);
+  while (run.values.has('drainFollowup')) {
+    assert.ok(run.values.get('alarm') > clock);
+    clock = run.values.get('alarm');
+    run.values.delete('alarm');
+    await Promise.all([run.publisher.alarm(), run.publisher.drain()]);
+    assert.ok(run.results.length <= 7);
+  }
+  await run.publisher.alarm(); // A duplicate alarm never seeds a new chain.
+  assert.deepEqual(run.results.map(r => r.event_id), jobs.slice(0, 7).map(j => j.event_id));
+  assert.equal(run.calls.filter(call => call === 'launch').length, 7);
+  await run.publisher.drain();
+  assert.equal(run.result().event_id, jobs[7].event_id);
+});
+
+test('a private login takes over the alarm and expires even when a drain was scheduled', async () => {
+  const { createBrowserPublisher } = await load();
+  let clock = 10000;
+  const run = setup(createBrowserPublisher, { authenticated: true, jobs: queuedJobs('upsert', 'upsert'), deps: { now: () => clock } });
+  await run.publisher.drain();
+  const drainDue = run.values.get('alarm');
+  await run.publisher.start();
+  const expires = run.values.get('login').expires;
+  assert.ok(expires > drainDue);
+  assert.equal(run.values.has('drainFollowup'), false);
+  clock = drainDue;
+  await run.publisher.alarm();
+  assert.equal(run.values.get('alarm'), expires);
+  await run.publisher.drain();
+  clock = expires;
+  await run.publisher.alarm();
+  assert.equal(run.values.has('login'), false);
+  assert.equal(run.values.has('alarm'), false);
+  assert.equal(run.results.length, 1);
+});
+
+test('an alarm obeys the pending check when another process has cleared the queue', async () => {
+  const { createBrowserPublisher } = await load();
+  let clock = 10000;
+  const options = { authenticated: true, jobs: queuedJobs('upsert', 'upsert'), deps: { now: () => clock } };
+  const run = setup(createBrowserPublisher, options);
+  await run.publisher.drain();
+  clock = run.values.get('alarm');
+  options.pending = false;
+  await run.publisher.alarm();
+  assert.equal(run.calls.filter(call => call === 'launch').length, 1);
+  assert.equal(run.values.has('drainFollowup'), false);
+});
+
+test('an uncertain Save stays in review while the next eligible job uses a fresh session', async () => {
+  const { createBrowserPublisher } = await load();
+  const { UNCERTAIN_SAVE_ISSUE } = require('../worker/bandsintown-published');
+  let clock = 10000;
+  const run = setup(createBrowserPublisher, { authenticated: true, jobs: queuedJobs('upsert', 'upsert'), deps: {
+    now: () => clock,
+    createOperator: () => async job => job.event_id === 'show-0'
+      ? { status: 'review', issue: UNCERTAIN_SAVE_ISSUE }
+      : { status: 'verified', bandsintown_id: '73822' },
+  } });
+  await run.publisher.drain();
+  clock = run.values.get('alarm');
+  await run.publisher.alarm();
+  assert.deepEqual(run.results.map(r => [r.event_id, r.status]), [['show-0', 'review'], ['show-1', 'verified']]);
+  assert.equal(run.calls.filter(call => call === 'launch').length, 2);
+  assert.equal(run.values.has('drainFollowup'), false);
 });
 
 test('private sign-in persists only after the artist dashboard opens with the restored session', async () => {

@@ -1,9 +1,12 @@
 import hosted from './bandsintown-browser.js';
+import published from './bandsintown-published.js';
 
 const { ENTRY, dashboardUrl, isArtistPage } = hosted;
 const loginLifetime = 5 * 60_000;
 const maxJobsPerDrain = 3;
 const drainClaimWindowMs = 60_000;
+const maxFollowups = 6;
+const followupDelayMs = 45_000;
 const noStore = { 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' };
 const reply = (status, data) => Response.json(data, { status, headers: noStore });
 
@@ -94,7 +97,8 @@ export function createBrowserPublisher(env, storage, deps) {
   let busy = false;
 
   async function closeLogin(login) {
-    if (login) await binding.closeSession(login.sessionId).catch(() => {});
+    if (!login) return;
+    await binding.closeSession(login.sessionId).catch(() => {});
     await storage.delete('login');
     await storage.deleteAlarm();
   }
@@ -113,6 +117,7 @@ export function createBrowserPublisher(env, storage, deps) {
     try {
       const target = await binding.devtools.newTarget(acquired.sessionId, ENTRY);
       login = { owner, sessionId: acquired.sessionId, targetId: target.id, expires: now() + loginLifetime };
+      await storage.delete('drainFollowup');
       await storage.put('login', login);
       await storage.setAlarm(login.expires);
       return await viewer(login);
@@ -150,8 +155,8 @@ export function createBrowserPublisher(env, storage, deps) {
   }
 
   async function drain() {
-    if (env.SHOW_SYNC_LIVE !== 'true' || !env.GEMINI_API_KEY || !profile.exists() ||
-        await storage.get('signInRequired') || await currentLogin(storage, now) || (await storage.get('nextAttempt') || 0) > now()) return;
+    if (env.SCHEDULES_PAUSED === 'true' || env.SHOW_SYNC_LIVE !== 'true' || !env.GEMINI_API_KEY || !profile.exists() ||
+        await storage.get('signInRequired') || await storage.get('login') || (await storage.get('nextAttempt') || 0) > now()) return;
     if (!(await runner('pending')).pending) return;
     // Capacity failures and expired sessions happen before a database claim. The next cron retries unchanged work.
     const claimUntil = now() + drainClaimWindowMs;
@@ -177,16 +182,35 @@ export function createBrowserPublisher(env, storage, deps) {
           result = { status: 'review', issue: 'Check Upcoming Events in Bandsintown before retrying. The publishing browser disconnected.' };
         }
         const receipt = await runner('result', { ...identity, ...result });
-        if (receipt.wait || result.status !== 'verified' || !isArtistPage(page.url())) return;
+        if (receipt.wait || !isArtistPage(page.url())) return;
+        const heldSave = result.status === 'review' && result.issue === published.UNCERTAIN_SAVE_ISSUE;
+        if (result.status !== 'verified' && !heldSave) return;
         try {
           if (!await ready(page)) return;
           profile.write(await extract(context, page));
         } catch { return; }
         // Reuse this session only after a confirmed cancellation. The next claim checks Calendar again.
-        if (job.operation !== 'remove' || now() >= claimUntil) return;
+        if (heldSave || job.operation !== 'remove' || now() >= claimUntil) return true;
       }
+      return true;
     } finally {
       await browser.close().catch(() => {});
+    }
+  }
+
+  async function drainSeries(followup) {
+    if (followup && now() < followup.due) {
+      await storage.setAlarm(followup.due);
+      return;
+    }
+    if (followup) await storage.delete('drainFollowup');
+    const remaining = followup ? followup.remaining : maxFollowups;
+    // A held Save stays in review. A fresh browser can handle a different queued job
+    // after a healthy dashboard check. Never start a session for an empty queue.
+    if (await drain() && remaining > 0 && (await runner('pending')).pending) {
+      const due = now() + followupDelayMs;
+      await storage.put('drainFollowup', { due, remaining: remaining - 1 });
+      await storage.setAlarm(due);
     }
   }
 
@@ -207,12 +231,19 @@ export function createBrowserPublisher(env, storage, deps) {
       const login = await currentLogin(storage, now);
       return { runnerConnected: profile.exists() && !await storage.get('signInRequired'), browserLogin: true, signingIn: !!login && login.owner === owner };
     },
-    start: () => exclusive(start, true), finish: () => exclusive(finish, true), drain: () => exclusive(drain),
+    start: () => exclusive(start, true), finish: () => exclusive(finish, true),
+    drain: () => exclusive(async () => drainSeries(await storage.get('drainFollowup'))),
     async alarm() {
-      const login = await storage.get('login');
-      if (!login || login.expires > now()) return;
       if (busy) return storage.setAlarm(now() + 15000);
-      return exclusive(() => closeLogin(login));
+      return exclusive(async () => {
+        const login = await storage.get('login');
+        if (login) {
+          if (login.expires > now()) return storage.setAlarm(login.expires);
+          return closeLogin(login);
+        }
+        const followup = await storage.get('drainFollowup');
+        if (followup) await drainSeries(followup);
+      });
     },
   };
 }

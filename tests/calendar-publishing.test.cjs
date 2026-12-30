@@ -419,6 +419,59 @@ async function waitFor(predicate) {
   assert.fail('The durable notification was not processed');
 }
 
+test('runner prioritizes approved current removals with a receipt and keeps pilot and sync gates', async t => {
+  const calendarId = 'booking@nickrainsmusic.com';
+  const token = 'runner-secret-long-enough-for-testing';
+  const listing = { calendarRemoval: 'cancelled', showAt: '2090-01-01T21:00:00Z', date: '2090-01-01', time: '21:00', timeZone: 'UTC' };
+  const valid = { event_id: 'valid', listing, bandsintown_id: '73822' };
+  let candidates = [
+    { ...valid, event_id: 'bad-receipt', bandsintown_id: 'unknown' },
+    { ...valid, event_id: 'wrong-time', listing: { ...listing, time: '10:00' } },
+    { ...valid, event_id: 'invalid-calendar', listing: { ...listing, validationIssue: true } },
+    valid,
+  ];
+  let syncing = false;
+  let scans = 0;
+  const claims = [];
+  function publisher(pilot) {
+    const instance = createCalendarPublisher({
+      cors: () => ({}), managed: { isSyncing: async () => syncing },
+      get: async path => {
+        if (path.startsWith('calendar_publish_state')) return [{ calendar_id: calendarId, received: 1, processed: 1 }];
+        assert.match(path, /artist_id=eq\.artist&status=eq\.pending&operation=eq\.remove&bandsintown_id=not\.is\.null/);
+        assert.match(path, /calendarRemoval=in\.\(cancelled,ineligible,absent\)/);
+        scans++;
+        return candidates;
+      },
+      rpc: async (name, body) => {
+        assert.equal(name, 'calendar_publish_claim');
+        assert.equal(body.p_artist, 'artist');
+        claims.push(body.p_pilot_event);
+        return [];
+      },
+    }, { SHOW_SYNC_ARTIST_ID: 'artist', SHOW_SYNC_LIVE: 'true', SHOW_SYNC_RUNNER_TOKEN: token,
+      SHOW_SYNC_PILOT_EVENT_ID: pilot, SHOW_SYNC_URL: 'https://worker.example' });
+    t.after(() => instance.close());
+    return instance;
+  }
+  async function claim(instance) {
+    const path = '/calendar-publish/runner/claim';
+    const req = { method: 'POST', url: path, headers: { authorization: 'Bearer ' + token } };
+    const res = { writeHead(code) { this.code = code; }, end() {} };
+    await instance.route(req, res, path);
+    return res.code;
+  }
+  const live = publisher();
+  assert.equal(await claim(live), 200);
+  candidates = candidates.slice(0, -1);
+  assert.equal(await claim(live), 200);
+  assert.equal(await claim(publisher('pilot-id')), 200);
+  syncing = true;
+  assert.equal(await claim(live), 409);
+  assert.deepEqual(claims, ['valid', null, 'pilot-id']);
+  assert.equal(scans, 2);
+});
+
 test('only the owner can approve the displayed removal revision with its dated receipt', async t => {
   const good = { operation:'remove',revision:'a9b92003-bbdc-4af1-833b-c8c1ce1304e2',bandsintown_id:'1234',
     listing:{calendarRemoval:'cancelled',showAt:'2090-01-01T21:00:00Z',date:'2090-01-01',time:'21:00',timeZone:'UTC'} };
