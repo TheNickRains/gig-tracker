@@ -371,7 +371,17 @@ function createCalendarPublisher(deps, env = process.env) {
         if (!deps.managed) setTimeout(wake, 1000);
         return response(req, res, 409, { error: 'Calendar is syncing' });
       }
-      const [job] = await deps.rpc('calendar_publish_claim', { p_artist: artist, p_pilot_event: pilot });
+      let preferred = pilot;
+      if (!preferred) {
+        // A cancelled listing can block an otherwise valid replacement at a nearby time.
+        // Only prioritize previously queued removals with a receipt and a current Calendar removal.
+        const removals = await deps.get(showsPath + '&status=eq.pending&operation=eq.remove&bandsintown_id=not.is.null' +
+          '&listing->>calendarRemoval=in.(cancelled,ineligible,absent)&listing->>showAt=gt.' + encodeURIComponent(new Date().toISOString()) +
+          '&select=event_id,bandsintown_id,listing&order=updated_at.asc,event_id.asc');
+        preferred = removals.find(row => /^\d{1,30}$/.test(row.bandsintown_id || '') &&
+          !row.listing?.validationIssue && futureRemoval(row.listing))?.event_id || null;
+      }
+      const [job] = await deps.rpc('calendar_publish_claim', { p_artist: artist, p_pilot_event: preferred });
       if (deps.managed) return response(req, res, 200, { job: job || null });
       if (job) {
         clearTimeout(leaseWake);
