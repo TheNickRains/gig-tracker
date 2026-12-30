@@ -2,6 +2,8 @@ import hosted from './bandsintown-browser.js';
 
 const { ENTRY, dashboardUrl, isArtistPage } = hosted;
 const loginLifetime = 5 * 60_000;
+const maxJobsPerDrain = 3;
+const drainClaimWindowMs = 60_000;
 const noStore = { 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' };
 const reply = (status, data) => Response.json(data, { status, headers: noStore });
 
@@ -152,6 +154,7 @@ export function createBrowserPublisher(env, storage, deps) {
         await storage.get('signInRequired') || await currentLogin(storage, now) || (await storage.get('nextAttempt') || 0) > now()) return;
     if (!(await runner('pending')).pending) return;
     // Capacity failures and expired sessions happen before a database claim. The next cron retries unchanged work.
+    const claimUntil = now() + drainClaimWindowMs;
     const browser = await launch();
     try {
       const { page, context } = await restore(browser, profile.read());
@@ -163,19 +166,24 @@ export function createBrowserPublisher(env, storage, deps) {
         return;
       }
       const operate = createOperator(env, { connect: async () => browser, context });
-      const { job } = await runner('claim');
-      if (!job) return;
-      const identity = { event_id: job.event_id, revision: job.revision };
-      let result;
-      try {
-        result = await operate(job, async () => (await runner('check', identity)).current === true);
-      } catch {
-        result = { status: 'review', issue: 'Check Upcoming Events in Bandsintown before retrying. The publishing browser disconnected.' };
-      }
-      // Preserve the previous profile if the event changes the dashboard page or the provider is unreachable.
-      await runner('result', { ...identity, ...result });
-      if (result.status === 'verified' && isArtistPage(page.url())) {
-        try { if (await ready(page)) profile.write(await extract(context, page)); } catch { /* Keep the last verified login. */ }
+      for (let attempt = 0; attempt < maxJobsPerDrain; attempt++) {
+        const { job } = await runner('claim');
+        if (!job) return;
+        const identity = { event_id: job.event_id, revision: job.revision };
+        let result;
+        try {
+          result = await operate(job, async () => (await runner('check', identity)).current === true);
+        } catch {
+          result = { status: 'review', issue: 'Check Upcoming Events in Bandsintown before retrying. The publishing browser disconnected.' };
+        }
+        const receipt = await runner('result', { ...identity, ...result });
+        if (receipt.wait || result.status !== 'verified' || !isArtistPage(page.url())) return;
+        try {
+          if (!await ready(page)) return;
+          profile.write(await extract(context, page));
+        } catch { return; }
+        // Reuse this session only after a confirmed cancellation. The next claim checks Calendar again.
+        if (job.operation !== 'remove' || now() >= claimUntil) return;
       }
     } finally {
       await browser.close().catch(() => {});
